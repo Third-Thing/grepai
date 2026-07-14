@@ -190,14 +190,11 @@ func (w *Watcher) debounceEvent(event FileEvent) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
 
-	// Merge events: delete > create/modify
-	existing, exists := w.pending[event.Path]
-	if exists && existing.Type == EventDelete && event.Type != EventDelete {
-		// Keep delete if file was deleted then recreated quickly
-		// This will be handled as delete + create
-	} else {
-		w.pending[event.Path] = event
-	}
+	// Keep the latest event for each path. Git discard and other atomic
+	// replacements often emit Remove then Create for the same path; keeping
+	// the earlier delete would drop the recreate and falsely remove the file
+	// from the index.
+	w.pending[event.Path] = event
 
 	// Reset timer
 	if w.timer != nil {
@@ -206,11 +203,30 @@ func (w *Watcher) debounceEvent(event FileEvent) {
 	w.timer = time.AfterFunc(time.Duration(w.debounceMs)*time.Millisecond, w.flush)
 }
 
+// resolveEvent checks the filesystem for delete/rename events so brief
+// unlink+create sequences (e.g. git checkout) are not treated as permanent
+// removals when the path still exists after the debounce window.
+func (w *Watcher) resolveEvent(event FileEvent) FileEvent {
+	if event.Type != EventDelete && event.Type != EventRename {
+		return event
+	}
+
+	fullPath := filepath.Join(w.root, event.Path)
+	info, err := os.Stat(fullPath)
+	if err != nil || info.IsDir() {
+		return event
+	}
+
+	// Path still exists: treat as a content change, not a removal.
+	event.Type = EventModify
+	return event
+}
+
 func (w *Watcher) flush() {
 	w.pendingMu.Lock()
 	events := make([]FileEvent, 0, len(w.pending))
 	for _, event := range w.pending {
-		events = append(events, event)
+		events = append(events, w.resolveEvent(event))
 	}
 	w.pending = make(map[string]FileEvent)
 	w.pendingMu.Unlock()
