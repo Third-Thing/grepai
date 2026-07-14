@@ -36,6 +36,50 @@ func TestWatchUIModelLifecycleTransition(t *testing.T) {
 	}
 }
 
+func TestWatchUIModelClearsScannedFileWhenEmbeddingStarts(t *testing.T) {
+	m := newWatchUIModel(nil)
+
+	next, _ := m.Update(watchUIScanMsg{current: 3, total: 10, file: "src/auth/handler.go"})
+	m = next.(watchUIModel)
+	if m.scanFile != "src/auth/handler.go" {
+		t.Fatalf("scanFile = %q, want scanned file", m.scanFile)
+	}
+
+	panel := m.renderProgressPanel(80, 12)
+	if !strings.Contains(panel, "Scanning: src/auth/handler.go") {
+		t.Fatalf("progress panel missing scanned file: %q", panel)
+	}
+
+	next, _ = m.Update(watchUIEmbedMsg{completed: 0, total: 10})
+	m = next.(watchUIModel)
+	if m.scanFile != "" {
+		t.Fatalf("scanFile = %q after embedding started, want empty", m.scanFile)
+	}
+
+	panel = m.renderProgressPanel(80, 12)
+	if strings.Contains(panel, "src/auth/handler.go") || strings.Contains(panel, "Scanning:") {
+		t.Fatalf("progress panel shows stale scanned file while embedding: %q", panel)
+	}
+}
+
+func TestWatchUIModelClearsScannedFileWhenScanFinishesWithoutEmbedding(t *testing.T) {
+	m := newWatchUIModel(nil)
+
+	next, _ := m.Update(watchUIScanMsg{current: 10, total: 10, file: "src/auth/handler.go"})
+	m = next.(watchUIModel)
+
+	next, _ = m.Update(watchUIPhaseMsg{current: 4})
+	m = next.(watchUIModel)
+	if m.scanFile != "" {
+		t.Fatalf("scanFile = %q after entering steady phase, want empty", m.scanFile)
+	}
+
+	panel := m.renderProgressPanel(80, 12)
+	if strings.Contains(panel, "src/auth/handler.go") || strings.Contains(panel, "Scanning:") {
+		t.Fatalf("progress panel shows stale scanned file in steady phase: %q", panel)
+	}
+}
+
 func TestWatchUIModelLedgerLimit(t *testing.T) {
 	m := newWatchUIModel(nil)
 

@@ -236,6 +236,9 @@ func (m watchUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.current = len(m.phases) - 1
 		}
 		m.currentStep = msg.current
+		if m.currentStep != 1 {
+			m.scanFile = ""
+		}
 
 	case watchUIScanMsg:
 		m.progress.setScanProgress(msg.current, msg.total)
@@ -247,6 +250,7 @@ func (m watchUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case watchUIEmbedMsg:
 		m.progress.setEmbedProgress(msg.completed, msg.total)
 		if msg.total > 0 {
+			m.scanFile = ""
 			m.currentStep = 2
 		}
 		if msg.retrying {
@@ -734,8 +738,8 @@ func (m watchUIModel) renderProgressPanel(width, height int) string {
 			m.filesIndexed, m.chunksCreated, m.filesRemoved)),
 	)
 
-	if m.scanFile != "" {
-		lines = append(lines, m.theme.muted.Render("Current file: "+truncateRunes(m.scanFile, width-6)))
+	if m.currentStep == 1 && m.scanFile != "" {
+		lines = append(lines, m.theme.muted.Render("Scanning: "+truncateRunes(m.scanFile, width-6)))
 	}
 	if m.currentActivity != "" {
 		lines = append(lines, m.theme.info.Render("Activity: "+truncateRunes(m.currentActivity, width-6)))
