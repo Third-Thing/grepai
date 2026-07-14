@@ -2,6 +2,7 @@ package embedder
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/yoanbernabeu/grepai/config"
 )
@@ -18,6 +19,17 @@ func NewFromConfig(cfg *config.Config) (Embedder, error) {
 		}
 		if cfg.Embedder.Dimensions != nil {
 			opts = append(opts, WithOllamaDimensions(*cfg.Embedder.Dimensions))
+		}
+		if cfg.Embedder.Ollama.UnloadWhenIdle {
+			idleTimeout := cfg.Embedder.Ollama.IdleTimeout
+			if idleTimeout == "" {
+				idleTimeout = config.DefaultOllamaIdleTimeout
+			}
+			duration, err := time.ParseDuration(idleTimeout)
+			if err != nil || duration <= 0 {
+				return nil, fmt.Errorf("invalid Ollama idle timeout %q: must be a positive duration", idleTimeout)
+			}
+			opts = append(opts, WithOllamaKeepAlive(idleTimeout))
 		}
 		return NewOllamaEmbedder(opts...), nil
 

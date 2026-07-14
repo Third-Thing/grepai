@@ -115,7 +115,14 @@ embedder:
   model: nomic-embed-text
   endpoint: http://localhost:11434
   dimensions: 768
+  ollama:
+    unload_when_idle: true
+    idle_timeout: 5s
 ```
+
+`unload_when_idle` sends `idle_timeout` as Ollama's `keep_alive` value on real
+embedding requests. Requests in the same change burst reuse the loaded model;
+Ollama releases it after the last request has been idle for that duration.
 
 Available models:
 - `nomic-embed-text` - Fast, good quality (768 dims, English)

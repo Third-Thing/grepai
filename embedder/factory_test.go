@@ -31,6 +31,46 @@ func TestNewFromConfig_Ollama(t *testing.T) {
 	}
 }
 
+func TestNewFromConfig_OllamaUnloadWhenIdle(t *testing.T) {
+	cfg := &config.Config{
+		Embedder: config.EmbedderConfig{
+			Provider: "ollama",
+			Model:    "nomic-embed-text",
+			Endpoint: "http://localhost:11434",
+			Ollama: config.OllamaEmbedderConfig{
+				UnloadWhenIdle: true,
+			},
+		},
+	}
+
+	emb, err := NewFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("failed to create embedder: %v", err)
+	}
+	defer emb.Close()
+
+	ollamaEmb := emb.(*OllamaEmbedder)
+	if ollamaEmb.keepAlive != config.DefaultOllamaIdleTimeout {
+		t.Errorf("expected default keep_alive %q, got %q", config.DefaultOllamaIdleTimeout, ollamaEmb.keepAlive)
+	}
+}
+
+func TestNewFromConfig_OllamaRejectsInvalidIdleTimeout(t *testing.T) {
+	cfg := &config.Config{
+		Embedder: config.EmbedderConfig{
+			Provider: "ollama",
+			Ollama: config.OllamaEmbedderConfig{
+				UnloadWhenIdle: true,
+				IdleTimeout:    "soon",
+			},
+		},
+	}
+
+	if _, err := NewFromConfig(cfg); err == nil {
+		t.Fatal("expected an invalid idle timeout error")
+	}
+}
+
 func TestNewFromConfig_OpenAI(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "test-key")
 

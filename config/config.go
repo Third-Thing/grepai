@@ -20,6 +20,7 @@ const (
 
 	DefaultEmbedderProvider         = "ollama"
 	DefaultOllamaEmbeddingModel     = "nomic-embed-text"
+	DefaultOllamaIdleTimeout        = "5s"
 	DefaultLMStudioEmbeddingModel   = "text-embedding-nomic-embed-text-v1.5"
 	DefaultOpenAIEmbeddingModel     = "text-embedding-3-small"
 	DefaultSyntheticEmbeddingModel  = "hf:nomic-ai/nomic-embed-text-v1.5"
@@ -106,12 +107,23 @@ type BoostRule struct {
 }
 
 type EmbedderConfig struct {
-	Provider    string `yaml:"provider"` // ollama | lmstudio | openai | synthetic | openrouter
-	Model       string `yaml:"model"`
-	Endpoint    string `yaml:"endpoint,omitempty"`
-	APIKey      string `yaml:"api_key,omitempty"`
-	Dimensions  *int   `yaml:"dimensions,omitempty"`
-	Parallelism int    `yaml:"parallelism"` // Number of parallel workers for batch embedding (default: 4)
+	Provider    string               `yaml:"provider"` // ollama | lmstudio | openai | synthetic | openrouter
+	Model       string               `yaml:"model"`
+	Endpoint    string               `yaml:"endpoint,omitempty"`
+	APIKey      string               `yaml:"api_key,omitempty"`
+	Dimensions  *int                 `yaml:"dimensions,omitempty"`
+	Parallelism int                  `yaml:"parallelism"` // Number of parallel workers for batch embedding (default: 4)
+	Ollama      OllamaEmbedderConfig `yaml:"ollama,omitempty"`
+}
+
+// OllamaEmbedderConfig holds Ollama-specific embedder options.
+type OllamaEmbedderConfig struct {
+	// UnloadWhenIdle, when true, tells grepai to release the Ollama model from
+	// memory after embedding requests have been idle for IdleTimeout.
+	UnloadWhenIdle bool `yaml:"unload_when_idle,omitempty"`
+	// IdleTimeout controls how long Ollama keeps the model loaded after the most
+	// recent embedding request. It defaults to 5s when UnloadWhenIdle is enabled.
+	IdleTimeout string `yaml:"idle_timeout,omitempty"`
 }
 
 // GetDimensions returns the configured dimensions or a default value.

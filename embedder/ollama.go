@@ -21,12 +21,14 @@ type OllamaEmbedder struct {
 	endpoint   string
 	model      string
 	dimensions int
+	keepAlive  string
 	client     *http.Client
 }
 
 type ollamaEmbedRequest struct {
-	Model  string `json:"model"`
-	Prompt string `json:"prompt"`
+	Model     string `json:"model"`
+	Prompt    string `json:"prompt"`
+	KeepAlive string `json:"keep_alive,omitempty"`
 }
 
 type ollamaEmbedResponse struct {
@@ -52,6 +54,12 @@ func WithOllamaDimensions(dimensions int) OllamaOption {
 	}
 }
 
+func WithOllamaKeepAlive(keepAlive string) OllamaOption {
+	return func(e *OllamaEmbedder) {
+		e.keepAlive = keepAlive
+	}
+}
+
 func NewOllamaEmbedder(opts ...OllamaOption) *OllamaEmbedder {
 	e := &OllamaEmbedder{
 		endpoint:   defaultOllamaEndpoint,
@@ -71,8 +79,9 @@ func NewOllamaEmbedder(opts ...OllamaOption) *OllamaEmbedder {
 
 func (e *OllamaEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
 	reqBody := ollamaEmbedRequest{
-		Model:  e.model,
-		Prompt: text,
+		Model:     e.model,
+		Prompt:    text,
+		KeepAlive: e.keepAlive,
 	}
 
 	jsonData, err := json.Marshal(reqBody)

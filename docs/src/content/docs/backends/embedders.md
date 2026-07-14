@@ -49,7 +49,15 @@ embedder:
   model: nomic-embed-text
   endpoint: http://localhost:11434
   dimensions: 768
+  ollama:
+    unload_when_idle: true
+    idle_timeout: 5s
 ```
+
+With `unload_when_idle` enabled, each real embedding request resets Ollama's
+idle timeout. This keeps the model loaded across a burst of file changes and
+releases it after the final request has been idle for `idle_timeout` (default:
+`5s`). Increase the timeout if model loading is frequent during normal edits.
 
 ### Available Models
 
