@@ -7,7 +7,7 @@ import (
 )
 
 func TestSupportedExtensions(t *testing.T) {
-	supported := []string{".go", ".js", ".ts", ".py", ".rs", ".java", ".cxx", ".hxx"}
+	supported := []string{".go", ".js", ".ts", ".py", ".rs", ".java", ".cxx", ".hxx", ".iface"}
 	unsupported := []string{".exe", ".bin", ".png", ".jpg", ".mp3"}
 
 	for _, ext := range supported {
@@ -20,6 +20,35 @@ func TestSupportedExtensions(t *testing.T) {
 		if SupportedExtensions[ext] {
 			t.Errorf("expected %s to be unsupported", ext)
 		}
+	}
+}
+
+func TestScanner_ScanIfaceFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "Scintilla.iface"), []byte("fun void AddText=2001(int length, string text)\n"), 0644); err != nil {
+		t.Fatalf("failed to create .iface file: %v", err)
+	}
+
+	ignoreMatcher, err := NewIgnoreMatcher(tmpDir, []string{}, "")
+	if err != nil {
+		t.Fatalf("failed to create ignore matcher: %v", err)
+	}
+
+	scanner := NewScanner(tmpDir, ignoreMatcher)
+	files, _, err := scanner.Scan()
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	if len(files) != 1 || files[0].Path != "Scintilla.iface" {
+		t.Fatalf("expected Scintilla.iface to be scanned, got %+v", files)
+	}
+
+	metadata, _, err := scanner.ScanMetadata()
+	if err != nil {
+		t.Fatalf("metadata scan failed: %v", err)
+	}
+	if len(metadata) != 1 || metadata[0].Path != "Scintilla.iface" {
+		t.Fatalf("expected Scintilla.iface in metadata scan, got %+v", metadata)
 	}
 }
 

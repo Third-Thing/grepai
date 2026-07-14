@@ -75,6 +75,7 @@ var SupportedExtensions = map[string]bool{
 	".txt":    true,
 	".toml":   true,
 	".ini":    true,
+	".iface":  true,
 	".cfg":    true,
 	".conf":   true,
 	".env":    true,

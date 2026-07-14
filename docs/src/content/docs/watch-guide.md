@@ -89,6 +89,7 @@ The watcher indexes files with these extensions:
 | C# | `.cs` |
 | F# | `.fs`, `.fsx`, `.fsi` |
 | Pascal/Delphi | `.pas`, `.dpr` |
+| Scintilla interface definition | `.iface` |
 
 ### What Gets Skipped
 
