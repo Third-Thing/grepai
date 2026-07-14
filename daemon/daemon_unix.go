@@ -33,9 +33,24 @@ func IsProcessRunning(pid int) bool {
 // On Unix, uses flock(2) with LOCK_EX|LOCK_NB for non-blocking exclusive lock.
 // The lock is held for the lifetime of the process and released by the OS on exit.
 // Returns an error if the lock cannot be acquired (e.g., another process holds it).
+func tryLockFile(f *os.File) (bool, error) {
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		return true, nil
+	}
+	if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+		return false, nil
+	}
+	return false, fmt.Errorf("failed to acquire lock: %w", err)
+}
+
 func lockFile(f *os.File) error {
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("failed to acquire lock: %w", err)
+	acquired, err := tryLockFile(f)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return fmt.Errorf("failed to acquire lock: lock held")
 	}
 	return nil
 }

@@ -149,8 +149,8 @@ func WritePIDFile(logDir string) error {
 	}
 
 	// Keep lock file open and locked for the lifetime of this process.
-	// The OS will automatically release the lock when the process exits.
-	// We intentionally don't close lockFh here.
+	// RemovePIDFile releases it explicitly; the OS also releases it on exit.
+	retainLegacyLock(lockPath, lockFh)
 
 	return nil
 }
@@ -185,43 +185,25 @@ func ReadPIDFile(logDir string) (int, error) {
 	return pid, nil
 }
 
-// RemovePIDFile removes the PID file and its associated lock file.
+// RemovePIDFile removes the PID file. The stable lock file is intentionally
+// retained so an active lock can never be bypassed by unlinking its pathname.
 func RemovePIDFile(logDir string) error {
 	pidPath := filepath.Join(logDir, pidFileName)
-	lockPath := pidPath + ".lock"
-
-	// Remove lock file first (best effort, ignore errors)
-	_ = os.Remove(lockPath)
-
-	// Remove PID file
-	if err := os.Remove(pidPath); err != nil && !os.IsNotExist(err) {
+	if err := removeRuntimeRecords(pidPath); err != nil {
 		return fmt.Errorf("failed to remove PID file: %w", err)
 	}
 	return nil
 }
 
-// GetRunningPID returns the PID of the running watcher process, or 0 if not running.
-// Automatically cleans up stale PID files (where the process no longer exists).
-// This is a convenience function that combines ReadPIDFile, IsProcessRunning, and
-// stale PID cleanup in one call.
+// GetRunningPID returns the reported PID of the running watcher process, or 0
+// if not running. New registrations use their lifetime lock for liveness;
+// PID-only records from older versions retain process-based detection.
 func GetRunningPID(logDir string) (int, error) {
-	pid, err := ReadPIDFile(logDir)
+	status, err := GetWatcherStatus(logDir)
 	if err != nil {
 		return 0, err
 	}
-
-	if pid == 0 {
-		return 0, nil
-	}
-
-	// Check if process is actually running
-	if !IsProcessRunning(pid) {
-		// Stale PID file - clean it up (best effort, ignore errors)
-		_ = RemovePIDFile(logDir)
-		return 0, nil
-	}
-
-	return pid, nil
+	return status.PID, nil
 }
 
 // WriteReadyFile writes the ready marker file to indicate the daemon has
@@ -339,25 +321,23 @@ func WriteWorktreePIDFile(logDir, worktreeID string) error {
 		return fmt.Errorf("another grepai worktree watch process is starting (lock held)")
 	}
 
-	// BUG FIX: Close lock file after PID write completes to prevent handle leak.
-	// The lock is only needed to serialize PID file writes; the PID file itself
-	// provides the liveness signal.
-	defer lockFh.Close()
-
 	// Write PID atomically using temp file + rename
 	pid := os.Getpid()
 	content := fmt.Sprintf("%d\n", pid)
 	tmpPath := pidPath + ".tmp"
 
 	if err := os.WriteFile(tmpPath, []byte(content), 0600); err != nil {
+		lockFh.Close()
 		return fmt.Errorf("failed to write PID file: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, pidPath); err != nil {
 		os.Remove(tmpPath)
+		lockFh.Close()
 		return fmt.Errorf("failed to rename PID file: %w", err)
 	}
 
+	retainLegacyLock(lockPath, lockFh)
 	return nil
 }
 
@@ -382,14 +362,10 @@ func ReadWorktreePIDFile(logDir, worktreeID string) (int, error) {
 	return pid, nil
 }
 
-// RemoveWorktreePIDFile removes the worktree PID file and its lock file.
+// RemoveWorktreePIDFile removes the worktree PID file and metadata.
 func RemoveWorktreePIDFile(logDir, worktreeID string) error {
 	pidPath := GetWorktreePIDFile(logDir, worktreeID)
-	lockPath := pidPath + ".lock"
-
-	_ = os.Remove(lockPath)
-
-	if err := os.Remove(pidPath); err != nil && !os.IsNotExist(err) {
+	if err := removeRuntimeRecords(pidPath); err != nil {
 		return fmt.Errorf("failed to remove PID file: %w", err)
 	}
 	return nil
@@ -397,22 +373,11 @@ func RemoveWorktreePIDFile(logDir, worktreeID string) error {
 
 // GetRunningWorktreePID returns the PID of the running worktree watcher, or 0 if not running.
 func GetRunningWorktreePID(logDir, worktreeID string) (int, error) {
-	pid, err := ReadWorktreePIDFile(logDir, worktreeID)
+	status, err := GetWorktreeWatcherStatus(logDir, worktreeID)
 	if err != nil {
 		return 0, err
 	}
-
-	if pid == 0 {
-		return 0, nil
-	}
-
-	// Check if process is actually running
-	if !IsProcessRunning(pid) {
-		_ = RemoveWorktreePIDFile(logDir, worktreeID)
-		return 0, nil
-	}
-
-	return pid, nil
+	return status.PID, nil
 }
 
 // WriteWorktreeReadyFile writes the ready marker file for a worktree.

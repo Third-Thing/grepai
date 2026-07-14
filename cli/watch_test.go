@@ -108,6 +108,23 @@ func TestStopWatchDaemon_NotRunning(t *testing.T) {
 	}
 }
 
+func TestStopWatchDaemon_RefusesForegroundWatcher(t *testing.T) {
+	logDir := t.TempDir()
+	registration, err := daemon.RegisterWatcher(logDir, daemon.WatchModeForeground, t.TempDir())
+	if err != nil {
+		t.Fatalf("RegisterWatcher() failed: %v", err)
+	}
+	defer registration.Close()
+
+	stopped, err := stopWatchDaemon(logDir, "")
+	if err == nil || !strings.Contains(err.Error(), "foreground mode") {
+		t.Fatalf("stopWatchDaemon() error = %v, want foreground-mode refusal", err)
+	}
+	if stopped {
+		t.Fatal("foreground watcher should not be reported as stopped")
+	}
+}
+
 func TestStopWatchDaemon_StalePID(t *testing.T) {
 	logDir := t.TempDir()
 	pidPath := filepath.Join(logDir, "grepai-watch.pid")
@@ -439,11 +456,34 @@ func TestRunWatch_MultiWorktreeUsesUIForeground(t *testing.T) {
 	foregroundErr := errors.New("foreground-called")
 	watchForegroundRunner = func() error { return foregroundErr }
 	uiErr := errors.New("ui-called")
-	watchForegroundUIRunner = func() error { return uiErr }
+	watchForegroundUIRunner = func() error {
+		metaFiles, err := filepath.Glob(filepath.Join(watchLogDir, "*.meta"))
+		if err != nil {
+			t.Fatalf("Glob() failed: %v", err)
+		}
+		if len(metaFiles) != 1 {
+			t.Fatalf("foreground UI registrations = %d, want 1 (%v)", len(metaFiles), metaFiles)
+		}
+		data, err := os.ReadFile(metaFiles[0])
+		if err != nil {
+			t.Fatalf("ReadFile() failed: %v", err)
+		}
+		if !strings.Contains(string(data), `"mode":"foreground"`) {
+			t.Fatalf("foreground UI metadata missing mode: %s", data)
+		}
+		return uiErr
+	}
 
 	err := runWatch(nil, nil)
 	if !errors.Is(err, uiErr) {
 		t.Fatalf("expected UI path for interactive watch, got: %v", err)
+	}
+	metaFiles, err := filepath.Glob(filepath.Join(watchLogDir, "*.meta"))
+	if err != nil {
+		t.Fatalf("Glob() after watch failed: %v", err)
+	}
+	if len(metaFiles) != 0 {
+		t.Fatalf("watch registration was not cleaned up: %v", metaFiles)
 	}
 }
 

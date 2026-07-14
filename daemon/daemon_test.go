@@ -235,7 +235,7 @@ func TestConcurrentPIDAccess(t *testing.T) {
 	}
 }
 
-func TestRemovePIDFile_CleansUpLockFile(t *testing.T) {
+func TestRemovePIDFile_RetainsStableLockFile(t *testing.T) {
 	skipIfWindows(t)
 	logDir := t.TempDir()
 
@@ -260,12 +260,13 @@ func TestRemovePIDFile_CleansUpLockFile(t *testing.T) {
 		t.Fatalf("RemovePIDFile() failed: %v", err)
 	}
 
-	// Verify both files are gone
+	// The PID is removed, but the stable lock pathname must remain. Unlinking a
+	// held lock would let another process create a different lock inode.
 	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
 		t.Error("PID file still exists after removal")
 	}
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Error("Lock file still exists after removal")
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Errorf("stable lock file was removed: %v", err)
 	}
 }
 

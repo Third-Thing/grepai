@@ -556,6 +556,8 @@ func truncatePath(path string, maxLen int) string {
 type watcherRuntimeStatus struct {
 	running    bool
 	pid        int
+	mode       daemon.WatchMode
+	err        error
 	logDir     string
 	logFile    string
 	worktreeID string
@@ -585,25 +587,32 @@ func resolveWatcherRuntimeStatus(projectRoot string) watcherRuntimeStatus {
 		status.logDir = logDir
 		status.worktreeID = worktreeID
 		if worktreeID != "" {
-			pid, _ := daemon.GetRunningWorktreePID(logDir, worktreeID)
+			watchStatus, watchErr := daemon.GetWorktreeWatcherStatus(logDir, worktreeID)
 			logFile := daemon.GetWorktreeLogFile(logDir, worktreeID)
-			if pid == 0 {
-				legacyPID, _ := daemon.GetRunningPID(logDir)
-				if legacyPID > 0 {
-					pid = legacyPID
+			if watchErr == nil && !watchStatus.Running {
+				legacyStatus, legacyErr := daemon.GetWatcherStatus(logDir)
+				if legacyErr != nil {
+					watchErr = legacyErr
+				}
+				if legacyStatus.Running {
+					watchStatus = legacyStatus
 					logFile = filepath.Join(logDir, "grepai-watch.log")
 				}
 			}
-			status.pid = pid
-			status.running = pid > 0
+			status.err = watchErr
+			status.pid = watchStatus.PID
+			status.mode = watchStatus.Mode
+			status.running = watchStatus.Running
 			status.logFile = logFile
 		} else {
-			pid, _ := daemon.GetRunningPID(logDir)
-			status.pid = pid
-			status.running = pid > 0
+			watchStatus, watchErr := daemon.GetWatcherStatus(logDir)
+			status.err = watchErr
+			status.pid = watchStatus.PID
+			status.mode = watchStatus.Mode
+			status.running = watchStatus.Running
 			status.logFile = filepath.Join(logDir, "grepai-watch.log")
 		}
-		if status.running || idx == len(logDirs)-1 {
+		if status.running || (status.err == nil && idx == len(logDirs)-1) {
 			return status
 		}
 	}
@@ -644,8 +653,24 @@ func renderStatusSummary(cfg *config.Config, stats *store.IndexStats, watch watc
 		sb.WriteString(fmt.Sprintf("Last updated: %s\n", stats.LastUpdated.Format("2006-01-02 15:04:05")))
 	}
 	sb.WriteString(fmt.Sprintf("Provider: %s (%s)\n", cfg.Embedder.Provider, cfg.Embedder.Model))
-	if watch.running {
-		sb.WriteString(fmt.Sprintf("Watcher: running (PID %d)\n", watch.pid))
+	if watch.err != nil {
+		sb.WriteString(fmt.Sprintf("Watcher: status unavailable (%v)\n", watch.err))
+	} else if watch.running {
+		details := ""
+		if watch.mode != daemon.WatchModeUnknown {
+			details = string(watch.mode)
+		}
+		if watch.pid > 0 {
+			if details != "" {
+				details += fmt.Sprintf(", PID %d", watch.pid)
+			} else {
+				details = fmt.Sprintf("PID %d", watch.pid)
+			}
+		}
+		if details != "" {
+			details = " (" + details + ")"
+		}
+		sb.WriteString("Watcher: running" + details + "\n")
 	} else {
 		sb.WriteString("Watcher: not running\n")
 	}

@@ -187,7 +187,7 @@ Run the watcher as a background daemon with built-in lifecycle management:
 # Start the watcher in background
 grepai watch --background
 
-# Check if the watcher is running
+# Check for a foreground or background watcher
 grepai watch --status
 
 # Stop the background watcher gracefully
@@ -213,6 +213,7 @@ The daemon waits for full initialization (embedder connection, initial scan) bef
 $ grepai watch --status
 Status: running
 PID: 12345
+Mode: background
 Log directory: /Users/you/Library/Logs/grepai
 Log file: /Users/you/Library/Logs/grepai/grepai-watch.log
 ```
@@ -268,11 +269,14 @@ echo "" > ~/Library/Logs/grepai/grepai-watch.log
 
 #### PID File Management
 
-The daemon uses PID files with file locking to:
+Foreground and background watchers use runtime records with a lifetime file lock to:
 
 - Prevent multiple watchers from starting simultaneously
-- Automatically clean up stale PID files from crashed processes
-- Detect if a watcher is already running
+- Detect a watcher even when its PID is outside the caller's PID namespace
+- Automatically clean up stale runtime records from crashed processes
+
+The PID is retained for display and background shutdown, but the file lock is
+the source used to determine whether the watcher is running.
 
 #### Alternative: Terminal Multiplexers
 

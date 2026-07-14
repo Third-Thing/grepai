@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yoanbernabeu/grepai/config"
+	"github.com/yoanbernabeu/grepai/daemon"
 	"github.com/yoanbernabeu/grepai/store"
 )
 
@@ -461,6 +462,7 @@ func TestRenderStatusSummaryIncludesWatcherInfo(t *testing.T) {
 	watch := watcherRuntimeStatus{
 		running: true,
 		pid:     999,
+		mode:    daemon.WatchModeForeground,
 		logFile: "/tmp/grepai-watch.log",
 	}
 
@@ -468,11 +470,20 @@ func TestRenderStatusSummaryIncludesWatcherInfo(t *testing.T) {
 	if !strings.Contains(out, "Files indexed: 12") {
 		t.Fatalf("summary missing files count: %q", out)
 	}
-	if !strings.Contains(out, "Watcher: running (PID 999)") {
+	if !strings.Contains(out, "Watcher: running (foreground, PID 999)") {
 		t.Fatalf("summary missing watcher status: %q", out)
 	}
 	if !strings.Contains(out, "/tmp/grepai-watch.log") {
 		t.Fatalf("summary missing watcher log path: %q", out)
+	}
+}
+
+func TestRenderStatusSummaryReportsUnavailableWatcherStatus(t *testing.T) {
+	cfg := config.DefaultConfig()
+	watch := watcherRuntimeStatus{err: fmt.Errorf("lock access denied")}
+	out := renderStatusSummary(cfg, &store.IndexStats{}, watch)
+	if !strings.Contains(out, "Watcher: status unavailable (lock access denied)") {
+		t.Fatalf("summary hid watcher status error: %q", out)
 	}
 }
 

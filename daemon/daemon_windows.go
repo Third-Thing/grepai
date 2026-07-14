@@ -55,7 +55,7 @@ func IsProcessRunning(pid int) bool {
 // On Windows, uses LockFileEx with LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY.
 // The lock is held for the lifetime of the process and released by the OS on exit.
 // Returns an error if the lock cannot be acquired (e.g., another process holds it).
-func lockFile(f *os.File) error {
+func tryLockFile(f *os.File) (bool, error) {
 	// OVERLAPPED structure for LockFileEx (can be zeroed for synchronous operation)
 	var overlapped syscall.Overlapped
 
@@ -70,7 +70,22 @@ func lockFile(f *os.File) error {
 	)
 
 	if ret == 0 {
-		return fmt.Errorf("failed to acquire lock: %w", err)
+		const errorLockViolation syscall.Errno = 33
+		if errno, ok := err.(syscall.Errno); ok && errno == errorLockViolation {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to acquire lock: %w", err)
+	}
+	return true, nil
+}
+
+func lockFile(f *os.File) error {
+	acquired, err := tryLockFile(f)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return fmt.Errorf("failed to acquire lock: lock held")
 	}
 	return nil
 }

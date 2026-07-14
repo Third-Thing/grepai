@@ -56,8 +56,8 @@ var watchProgressOutput watchProgressRenderer
 
 var watchCmd = &cobra.Command{
 	Use:   "watch",
-	Short: "Start the real-time file watcher daemon",
-	Long: `Start a background process that monitors file changes and maintains the index.
+	Short: "Start the real-time file watcher",
+	Long: `Start a process that monitors file changes and maintains the index.
 
 The watcher will:
 - Perform an initial scan comparing disk state with existing index
@@ -70,7 +70,7 @@ The watcher will:
 Background mode:
   grepai watch --background              Run in background with default log directory
   grepai watch --background --log-dir /custom/path  Run with custom log directory
-  grepai watch --status                  Check if background watcher is running
+  grepai watch --status                  Check if a foreground or background watcher is running
   grepai watch --stop                    Stop the background watcher
 
 Default log directories:
@@ -89,7 +89,7 @@ Log management:
 func init() {
 	watchCmd.Flags().BoolVar(&watchBackground, "background", false, "Run in background mode")
 	watchCmd.Flags().StringVar(&watchLogDir, "log-dir", "", "Directory for log files (default: OS-specific)")
-	watchCmd.Flags().BoolVar(&watchStatus, "status", false, "Show background watcher status")
+	watchCmd.Flags().BoolVar(&watchStatus, "status", false, "Show foreground or background watcher status")
 	watchCmd.Flags().BoolVar(&watchStop, "stop", false, "Stop the background watcher")
 	watchCmd.Flags().StringVar(&watchWorkspace, "workspace", "", "Workspace name for multi-project mode")
 	watchCmd.Flags().BoolVar(&watchNoUI, "no-ui", false, "Disable interactive UI in foreground mode")
@@ -177,22 +177,51 @@ func runWatch(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Check if already running in background (automatically cleans up stale PIDs)
-	var pid int
+	// Check if another foreground or background watcher owns this project.
+	var runtimeStatus daemon.WatchStatus
 	if worktreeID != "" {
-		pid, err = daemon.GetRunningWorktreePID(logDir, worktreeID)
-		if pid == 0 && err == nil {
+		runtimeStatus, err = daemon.GetWorktreeWatcherStatus(logDir, worktreeID)
+		if !runtimeStatus.Running && err == nil {
 			// Fallback: check regular PID file for backward compatibility
-			pid, err = daemon.GetRunningPID(logDir)
+			runtimeStatus, err = daemon.GetWatcherStatus(logDir)
 		}
 	} else {
-		pid, err = daemon.GetRunningPID(logDir)
+		runtimeStatus, err = daemon.GetWatcherStatus(logDir)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to check running status: %w", err)
 	}
-	if pid > 0 {
-		return fmt.Errorf("watcher is already running in background (PID %d)\nUse 'grepai watch --stop' to stop it", pid)
+	if runtimeStatus.Running {
+		return fmt.Errorf("watcher is already running%s", formatWatcherPID(runtimeStatus.PID))
+	}
+
+	projectRoot, err := config.FindProjectRoot()
+	if err != nil {
+		return err
+	}
+	mode := daemon.WatchModeForeground
+	if os.Getenv("GREPAI_BACKGROUND") == "1" {
+		mode = daemon.WatchModeBackground
+	}
+	var registration *daemon.WatchRegistration
+	if worktreeID != "" {
+		registration, err = daemon.RegisterWorktreeWatcher(logDir, worktreeID, mode, projectRoot)
+	} else {
+		registration, err = daemon.RegisterWatcher(logDir, mode, projectRoot)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to register watcher: %w", err)
+	}
+	defer func() {
+		if closeErr := registration.Close(); closeErr != nil {
+			log.Printf("Warning: failed to remove watcher registration: %v", closeErr)
+		}
+	}()
+	if mode == daemon.WatchModeForeground {
+		if err := saveWatchLogDirHint(projectRoot, logDir); err != nil {
+			return fmt.Errorf("failed to save watcher log directory: %w", err)
+		}
+		defer func() { _ = clearWatchLogDirHint(projectRoot) }()
 	}
 
 	if watchUseUISelector(
@@ -211,16 +240,15 @@ func runWatch(cmd *cobra.Command, args []string) error {
 }
 
 func showWatchStatus(logDir, worktreeID string) error {
-	// Get running PID (automatically cleans up stale PIDs)
-	var pid int
+	var status daemon.WatchStatus
 	var err error
 	var logFile string
 
 	if worktreeID != "" {
-		pid, err = daemon.GetRunningWorktreePID(logDir, worktreeID)
+		status, err = daemon.GetWorktreeWatcherStatus(logDir, worktreeID)
 		logFile = daemon.GetWorktreeLogFile(logDir, worktreeID)
 	} else {
-		pid, err = daemon.GetRunningPID(logDir)
+		status, err = daemon.GetWatcherStatus(logDir)
 		logFile = filepath.Join(logDir, "grepai-watch.log")
 	}
 
@@ -228,7 +256,7 @@ func showWatchStatus(logDir, worktreeID string) error {
 		return fmt.Errorf("failed to read PID file: %w", err)
 	}
 
-	if pid == 0 {
+	if !status.Running {
 		fmt.Println("Status: not running")
 		fmt.Printf("Log directory: %s\n", logDir)
 		if worktreeID != "" {
@@ -238,7 +266,12 @@ func showWatchStatus(logDir, worktreeID string) error {
 	}
 
 	fmt.Println("Status: running")
-	fmt.Printf("PID: %d\n", pid)
+	if status.PID > 0 {
+		fmt.Printf("PID: %d\n", status.PID)
+	}
+	if status.Mode != daemon.WatchModeUnknown {
+		fmt.Printf("Mode: %s\n", status.Mode)
+	}
 	fmt.Printf("Log directory: %s\n", logDir)
 	fmt.Printf("Log file: %s\n", logFile)
 	if worktreeID != "" {
@@ -246,6 +279,13 @@ func showWatchStatus(logDir, worktreeID string) error {
 	}
 
 	return nil
+}
+
+func formatWatcherPID(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (PID %d)", pid)
 }
 
 func stopWatchAcrossLogDirs(logDirs []string, worktreeID string, stopFn func(string, string) (bool, error)) (bool, string, error) {
@@ -269,16 +309,15 @@ func stopWatchAcrossLogDirs(logDirs []string, worktreeID string, stopFn func(str
 }
 
 func stopWatchDaemon(logDir, worktreeID string) (bool, error) {
-	// Get running PID (automatically cleans up stale PIDs)
-	var pid int
+	var status daemon.WatchStatus
 	var err error
 	var logFile string
 
 	if worktreeID != "" {
-		pid, err = daemon.GetRunningWorktreePID(logDir, worktreeID)
+		status, err = daemon.GetWorktreeWatcherStatus(logDir, worktreeID)
 		logFile = daemon.GetWorktreeLogFile(logDir, worktreeID)
 	} else {
-		pid, err = daemon.GetRunningPID(logDir)
+		status, err = daemon.GetWatcherStatus(logDir)
 		logFile = filepath.Join(logDir, "grepai-watch.log")
 	}
 
@@ -286,12 +325,18 @@ func stopWatchDaemon(logDir, worktreeID string) (bool, error) {
 		return false, fmt.Errorf("failed to read PID file: %w", err)
 	}
 
-	if pid == 0 {
+	if !status.Running {
 		return false, nil
 	}
+	if status.Mode == daemon.WatchModeForeground {
+		return false, fmt.Errorf("watcher is running in foreground mode; stop it from its terminal")
+	}
+	if status.PID <= 0 {
+		return false, fmt.Errorf("background watcher is running but its PID is not available")
+	}
 
-	fmt.Printf("Stopping background watcher (PID %d)...\n", pid)
-	if err := daemon.StopProcess(pid); err != nil {
+	fmt.Printf("Stopping background watcher (PID %d)...\n", status.PID)
+	if err := daemon.StopProcess(status.PID); err != nil {
 		return false, fmt.Errorf("failed to stop process: %w", err)
 	}
 
@@ -302,7 +347,11 @@ func stopWatchDaemon(logDir, worktreeID string) (bool, error) {
 	lastProgress := time.Now()
 
 	for time.Now().Before(deadline) {
-		if !daemon.IsProcessRunning(pid) {
+		current, statusErr := watcherStatusForScope(logDir, worktreeID)
+		if statusErr != nil {
+			return false, fmt.Errorf("failed to check watcher shutdown: %w", statusErr)
+		}
+		if !current.Running {
 			break
 		}
 
@@ -316,9 +365,13 @@ func stopWatchDaemon(logDir, worktreeID string) (bool, error) {
 	}
 
 	// Verify the process actually stopped
-	if daemon.IsProcessRunning(pid) {
+	current, statusErr := watcherStatusForScope(logDir, worktreeID)
+	if statusErr != nil {
+		return false, fmt.Errorf("failed to verify watcher shutdown: %w", statusErr)
+	}
+	if current.Running {
 		return false, fmt.Errorf("process did not stop within %v\nStill running? Try: kill -9 %d\nOr check logs at: %s",
-			shutdownTimeout, pid, logFile)
+			shutdownTimeout, status.PID, logFile)
 	}
 
 	// Clean up PID file
@@ -336,25 +389,31 @@ func stopWatchDaemon(logDir, worktreeID string) (bool, error) {
 	return true, nil
 }
 
+func watcherStatusForScope(logDir, worktreeID string) (daemon.WatchStatus, error) {
+	if worktreeID != "" {
+		return daemon.GetWorktreeWatcherStatus(logDir, worktreeID)
+	}
+	return daemon.GetWatcherStatus(logDir)
+}
+
 func startBackgroundWatch(logDir, worktreeID string) error {
-	// Check if already running (automatically cleans up stale PIDs)
-	var pid int
+	var status daemon.WatchStatus
 	var err error
 	var logFile string
 
 	if worktreeID != "" {
-		pid, err = daemon.GetRunningWorktreePID(logDir, worktreeID)
+		status, err = daemon.GetWorktreeWatcherStatus(logDir, worktreeID)
 		logFile = daemon.GetWorktreeLogFile(logDir, worktreeID)
 	} else {
-		pid, err = daemon.GetRunningPID(logDir)
+		status, err = daemon.GetWatcherStatus(logDir)
 		logFile = filepath.Join(logDir, "grepai-watch.log")
 	}
 
 	if err != nil {
 		return fmt.Errorf("failed to check running status: %w", err)
 	}
-	if pid > 0 {
-		return fmt.Errorf("watcher is already running (PID %d)", pid)
+	if status.Running {
+		return fmt.Errorf("watcher is already running%s", formatWatcherPID(status.PID))
 	}
 
 	// Build args for background process (exclude --background flag)
@@ -1773,7 +1832,7 @@ func runWatchForeground() error {
 	// Detect if running as background child process
 	isBackgroundChild := os.Getenv("GREPAI_BACKGROUND") == "1"
 
-	// If running in background, determine log directory and write PID file
+	// Background mode also writes readiness markers after initialization.
 	var logDir string
 	var worktreeID string
 	if isBackgroundChild {
@@ -1801,29 +1860,6 @@ func runWatchForeground() error {
 			worktreeID = gitInfo.WorktreeID
 		}
 
-		// Write PID file
-		if worktreeID != "" {
-			if err := daemon.WriteWorktreePIDFile(logDir, worktreeID); err != nil {
-				return fmt.Errorf("failed to write PID file: %w", err)
-			}
-		} else {
-			if err := daemon.WritePIDFile(logDir); err != nil {
-				return fmt.Errorf("failed to write PID file: %w", err)
-			}
-		}
-
-		// Ensure PID file is removed on exit
-		defer func() {
-			if worktreeID != "" {
-				if err := daemon.RemoveWorktreePIDFile(logDir, worktreeID); err != nil {
-					log.Printf("Warning: failed to remove PID file on exit: %v", err)
-				}
-			} else {
-				if err := daemon.RemovePIDFile(logDir); err != nil {
-					log.Printf("Warning: failed to remove PID file on exit: %v", err)
-				}
-			}
-		}()
 	}
 
 	// Find project root
@@ -2431,33 +2467,51 @@ func runWorkspaceWatch(logDir string) error {
 		return startBackgroundWorkspaceWatch(logDir, ws)
 	}
 
-	// Check if already running
-	pid, err := daemon.GetRunningWorkspacePID(logDir, watchWorkspace)
+	// Check if another foreground or background watcher owns this workspace.
+	runtimeStatus, err := daemon.GetWorkspaceWatcherStatus(logDir, watchWorkspace)
 	if err != nil {
 		return fmt.Errorf("failed to check running status: %w", err)
 	}
-	if pid > 0 {
-		return fmt.Errorf("workspace watcher is already running in background (PID %d)\nUse 'grepai watch --workspace %s --stop' to stop it", pid, watchWorkspace)
+	if runtimeStatus.Running {
+		return fmt.Errorf("workspace watcher is already running%s", formatWatcherPID(runtimeStatus.PID))
 	}
 
-	// Run in foreground mode
+	mode := daemon.WatchModeForeground
+	if os.Getenv("GREPAI_BACKGROUND") == "1" {
+		mode = daemon.WatchModeBackground
+	}
+	registration, err := daemon.RegisterWorkspaceWatcher(logDir, watchWorkspace, mode)
+	if err != nil {
+		return fmt.Errorf("failed to register workspace watcher: %w", err)
+	}
+	defer func() {
+		if closeErr := registration.Close(); closeErr != nil {
+			log.Printf("Warning: failed to remove workspace watcher registration: %v", closeErr)
+		}
+	}()
+
 	return runWorkspaceWatchForeground(logDir, ws)
 }
 
 func showWorkspaceWatchStatus(logDir string, ws *config.Workspace) error {
-	pid, err := daemon.GetRunningWorkspacePID(logDir, ws.Name)
+	status, err := daemon.GetWorkspaceWatcherStatus(logDir, ws.Name)
 	if err != nil {
 		return fmt.Errorf("failed to read PID file: %w", err)
 	}
 
-	if pid == 0 {
+	if !status.Running {
 		fmt.Printf("Workspace %s: not running\n", ws.Name)
 		fmt.Printf("Log directory: %s\n", logDir)
 		return nil
 	}
 
 	fmt.Printf("Workspace %s: running\n", ws.Name)
-	fmt.Printf("PID: %d\n", pid)
+	if status.PID > 0 {
+		fmt.Printf("PID: %d\n", status.PID)
+	}
+	if status.Mode != daemon.WatchModeUnknown {
+		fmt.Printf("Mode: %s\n", status.Mode)
+	}
 	fmt.Printf("Log directory: %s\n", logDir)
 	fmt.Printf("Log file: %s\n", daemon.GetWorkspaceLogFile(logDir, ws.Name))
 	fmt.Printf("Projects: %d\n", len(ws.Projects))
@@ -2469,18 +2523,24 @@ func showWorkspaceWatchStatus(logDir string, ws *config.Workspace) error {
 }
 
 func stopWorkspaceWatchDaemon(logDir, workspaceName string) error {
-	pid, err := daemon.GetRunningWorkspacePID(logDir, workspaceName)
+	status, err := daemon.GetWorkspaceWatcherStatus(logDir, workspaceName)
 	if err != nil {
 		return fmt.Errorf("failed to read PID file: %w", err)
 	}
 
-	if pid == 0 {
+	if !status.Running {
 		fmt.Printf("No background watcher is running for workspace %s\n", workspaceName)
 		return nil
 	}
+	if status.Mode == daemon.WatchModeForeground {
+		return fmt.Errorf("workspace watcher is running in foreground mode; stop it from its terminal")
+	}
+	if status.PID <= 0 {
+		return fmt.Errorf("background workspace watcher is running but its PID is not available")
+	}
 
-	fmt.Printf("Stopping workspace watcher %s (PID %d)...\n", workspaceName, pid)
-	if err := daemon.StopProcess(pid); err != nil {
+	fmt.Printf("Stopping workspace watcher %s (PID %d)...\n", workspaceName, status.PID)
+	if err := daemon.StopProcess(status.PID); err != nil {
 		return fmt.Errorf("failed to stop process: %w", err)
 	}
 
@@ -2490,13 +2550,21 @@ func stopWorkspaceWatchDaemon(logDir, workspaceName string) error {
 	deadline := time.Now().Add(shutdownTimeout)
 
 	for time.Now().Before(deadline) {
-		if !daemon.IsProcessRunning(pid) {
+		current, statusErr := daemon.GetWorkspaceWatcherStatus(logDir, workspaceName)
+		if statusErr != nil {
+			return fmt.Errorf("failed to check workspace watcher shutdown: %w", statusErr)
+		}
+		if !current.Running {
 			break
 		}
 		time.Sleep(pollInterval)
 	}
 
-	if daemon.IsProcessRunning(pid) {
+	current, statusErr := daemon.GetWorkspaceWatcherStatus(logDir, workspaceName)
+	if statusErr != nil {
+		return fmt.Errorf("failed to verify workspace watcher shutdown: %w", statusErr)
+	}
+	if current.Running {
 		return fmt.Errorf("process did not stop within %v", shutdownTimeout)
 	}
 
@@ -2509,13 +2577,12 @@ func stopWorkspaceWatchDaemon(logDir, workspaceName string) error {
 }
 
 func startBackgroundWorkspaceWatch(logDir string, ws *config.Workspace) error {
-	// Check if already running
-	pid, err := daemon.GetRunningWorkspacePID(logDir, ws.Name)
+	status, err := daemon.GetWorkspaceWatcherStatus(logDir, ws.Name)
 	if err != nil {
 		return fmt.Errorf("failed to check running status: %w", err)
 	}
-	if pid > 0 {
-		return fmt.Errorf("workspace watcher %s is already running (PID %d)", ws.Name, pid)
+	if status.Running {
+		return fmt.Errorf("workspace watcher %s is already running%s", ws.Name, formatWatcherPID(status.PID))
 	}
 
 	// Build extra args
@@ -2564,19 +2631,10 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 
 	isBackgroundChild := os.Getenv("GREPAI_BACKGROUND") == "1"
 
-	// If running in background, write PID file
+	// Background mode also configures daemon logging and readiness markers.
 	if isBackgroundChild {
 		log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 		log.SetPrefix(fmt.Sprintf("[grepai-workspace-%s] ", ws.Name))
-
-		if err := daemon.WriteWorkspacePIDFile(logDir, ws.Name); err != nil {
-			return fmt.Errorf("failed to write PID file: %w", err)
-		}
-		defer func() {
-			if err := daemon.RemoveWorkspacePIDFile(logDir, ws.Name); err != nil {
-				log.Printf("Warning: failed to remove PID file on exit: %v", err)
-			}
-		}()
 	}
 
 	if !isBackgroundChild {

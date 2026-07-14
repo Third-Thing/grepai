@@ -71,6 +71,7 @@ func WriteWorkspacePIDFile(logDir, workspaceName string) error {
 	}
 
 	// Keep lock file open and locked for the lifetime of this process
+	retainLegacyLock(lockPath, lockFh)
 	return nil
 }
 
@@ -95,14 +96,10 @@ func ReadWorkspacePIDFile(logDir, workspaceName string) (int, error) {
 	return pid, nil
 }
 
-// RemoveWorkspacePIDFile removes the workspace PID file and its lock file.
+// RemoveWorkspacePIDFile removes the workspace PID file and metadata.
 func RemoveWorkspacePIDFile(logDir, workspaceName string) error {
 	pidPath := GetWorkspacePIDFile(logDir, workspaceName)
-	lockPath := pidPath + ".lock"
-
-	_ = os.Remove(lockPath)
-
-	if err := os.Remove(pidPath); err != nil && !os.IsNotExist(err) {
+	if err := removeRuntimeRecords(pidPath); err != nil {
 		return fmt.Errorf("failed to remove PID file: %w", err)
 	}
 	return nil
@@ -110,22 +107,11 @@ func RemoveWorkspacePIDFile(logDir, workspaceName string) error {
 
 // GetRunningWorkspacePID returns the PID of the running workspace watcher, or 0 if not running.
 func GetRunningWorkspacePID(logDir, workspaceName string) (int, error) {
-	pid, err := ReadWorkspacePIDFile(logDir, workspaceName)
+	status, err := GetWorkspaceWatcherStatus(logDir, workspaceName)
 	if err != nil {
 		return 0, err
 	}
-
-	if pid == 0 {
-		return 0, nil
-	}
-
-	// Check if process is actually running
-	if !IsProcessRunning(pid) {
-		_ = RemoveWorkspacePIDFile(logDir, workspaceName)
-		return 0, nil
-	}
-
-	return pid, nil
+	return status.PID, nil
 }
 
 // WriteWorkspaceReadyFile writes the ready marker file for a workspace.
