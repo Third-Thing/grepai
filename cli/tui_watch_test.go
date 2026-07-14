@@ -484,6 +484,9 @@ func TestWatchUILogLevel(t *testing.T) {
 		{line: "Warning: failed to persist index", want: "error"},
 		{line: "warning: retry scheduled", want: "warn"},
 		{line: "watch session started", want: "info"},
+		// A clean run summary reports "0 failed" as a count, not an error.
+		{line: "Initial scan complete: 1 selected, 1 indexed, 0 failed, 158 chunks created, 0 files removed, 155 skipped", want: "info"},
+		{line: "Reused 141 cached embeddings for scintilla/src/Editor.cxx", want: "info"},
 	}
 
 	for _, tc := range tests {

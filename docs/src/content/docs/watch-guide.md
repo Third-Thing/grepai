@@ -41,8 +41,10 @@ Backend: gob
 RPG: disabled
 
 Performing initial scan...
-Indexing [================] 100% (245/245) src/auth/handler.go
-Initial scan complete: 245 files indexed, 1842 chunks created (took 45.2s)
+Scanning [================] 100% (300/300) src/auth/handler.go
+Selected  45/45 src/auth/handler.go
+Embedding [================] 100% (1842/1842)
+Initial scan complete: 45 selected, 45 indexed, 0 failed, 1842 chunks created, 0 files removed, 255 skipped (took 45.2s)
 Building symbol index...
 Symbol index built: 3421 symbols extracted
 
@@ -68,7 +70,20 @@ Watching for changes... (Press Ctrl+C to stop)
 2. **RPG bootstrap (optional)**: When `rpg.enabled: true`, builds the RPG graph after symbol extraction
 3. **File watching**: Monitors filesystem events (create, modify, delete, rename)
 4. **Debouncing**: Batches rapid changes to avoid redundant indexing
-5. **Atomic updates**: Prevents duplicate vectors during updates
+5. **Safe replacement**: Existing chunks stay searchable until new embeddings and metadata are saved
+
+### Indexing Progress Phases
+
+Full-index runs report four distinct phases (also shown in the watch TUI):
+
+| Phase | Meaning |
+|-------|---------|
+| **Scanning** | Walks the tree and filters files (gitignore, binary, unchanged hash/mod-time). Unchanged files are not "selected". |
+| **Selection** | Files that require indexing. Every selected file later gets completed or failed. |
+| **Embedding** | Aggregate embedding progress. Batches may mix chunks from several files, so this is not per-file. |
+| **Completion** | A file is completed only after its chunks **and** document metadata are stored. Cached embeddings follow the same selected/completed path. |
+
+Pre-selection filter skips (scanner ignores, unreadable files, up-to-date content) do not emit file outcome events. Post-selection failures appear in the summary as `failed` and in the TUI event ledger.
 
 ### What Gets Indexed
 

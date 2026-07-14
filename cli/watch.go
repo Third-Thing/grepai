@@ -747,7 +747,7 @@ func runWatchLoop(ctx context.Context, st store.VectorStore, symbolStore *trace.
 	}
 }
 
-func runInitialScan(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore *trace.GOBSymbolStore, tracedLanguages []string, lastIndexTime time.Time, isBackgroundChild bool, onScan func(current, total int, file string), onEmbed func(info indexer.BatchProgressInfo), processors ...*framework.ProcessorRegistry) (*indexer.IndexStats, error) {
+func runInitialScan(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore *trace.GOBSymbolStore, tracedLanguages []string, lastIndexTime time.Time, isBackgroundChild bool, onScan func(current, total int, file string), onEmbed func(info indexer.BatchProgressInfo), onIndexEvent func(event indexer.IndexProgressEvent), processors ...*framework.ProcessorRegistry) (*indexer.IndexStats, error) {
 	// Initial scan with progress
 	if !isBackgroundChild {
 		fmt.Println("\nPerforming initial scan...")
@@ -755,49 +755,24 @@ func runInitialScan(ctx context.Context, idx *indexer.Indexer, scanner *indexer.
 		log.Println("Performing initial scan...")
 	}
 
-	var stats *indexer.IndexStats
-	var err error
+	stats, err := idx.IndexAllWithEvents(ctx, func(event indexer.IndexProgressEvent) {
+		dispatchIndexProgressEvent(event, isBackgroundChild, onScan, onEmbed, onIndexEvent)
+	})
 	if !isBackgroundChild {
-		stats, err = idx.IndexAllWithBatchProgress(ctx,
-			func(info indexer.ProgressInfo) {
-				if onScan != nil {
-					onScan(info.Current, info.Total, info.CurrentFile)
-				} else {
-					printProgress(info.Current, info.Total, info.CurrentFile)
-				}
-			},
-			func(info indexer.BatchProgressInfo) {
-				if onEmbed != nil {
-					onEmbed(info)
-				} else {
-					printBatchProgress(info)
-				}
-			},
-		)
 		watchProgressOutput.clear()
 		fmt.Println()
-	} else {
-		stats, err = idx.IndexAllWithBatchProgress(ctx, func(info indexer.ProgressInfo) {
-			if onScan != nil {
-				onScan(info.Current, info.Total, info.CurrentFile)
-			}
-		}, func(info indexer.BatchProgressInfo) {
-			if onEmbed != nil {
-				onEmbed(info)
-			}
-		})
 	}
 
 	if err != nil {
 		return nil, fmt.Errorf("initial indexing failed: %w", err)
 	}
 
+	summary := fmt.Sprintf("Initial scan complete: %d selected, %d indexed, %d failed, %d chunks created, %d files removed, %d skipped (took %s)",
+		stats.FilesSelected, stats.FilesIndexed, stats.FilesFailed, stats.ChunksCreated, stats.FilesRemoved, stats.FilesSkipped, stats.Duration.Round(time.Millisecond))
 	if !isBackgroundChild {
-		fmt.Printf("Initial scan complete: %d files indexed, %d chunks created, %d files removed, %d skipped (took %s)\n",
-			stats.FilesIndexed, stats.ChunksCreated, stats.FilesRemoved, stats.FilesSkipped, stats.Duration.Round(time.Millisecond))
+		fmt.Println(summary)
 	} else {
-		log.Printf("Initial scan complete: %d files indexed, %d chunks created, %d files removed, %d skipped (took %s)",
-			stats.FilesIndexed, stats.ChunksCreated, stats.FilesRemoved, stats.FilesSkipped, stats.Duration.Round(time.Millisecond))
+		log.Println(summary)
 	}
 
 	// Index symbols for traced languages
@@ -961,10 +936,10 @@ const (
 )
 
 func watchProject(ctx context.Context, projectRoot string, emb embedder.Embedder, isBackgroundChild bool, onReady func()) error {
-	return watchProjectWithEventObserver(ctx, projectRoot, emb, isBackgroundChild, onReady, nil, nil, nil, nil, nil, nil)
+	return watchProjectWithEventObserver(ctx, projectRoot, emb, isBackgroundChild, onReady, nil, nil, nil, nil, nil, nil, nil)
 }
 
-func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb embedder.Embedder, isBackgroundChild bool, onReady func(), onEvent watchEventObserver, onScan func(current, total int, file string), onEmbed func(info indexer.BatchProgressInfo), onRPG func(step string, current, total int), onActivity watchActivityObserver, onStats watchStatsObserver) error {
+func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb embedder.Embedder, isBackgroundChild bool, onReady func(), onEvent watchEventObserver, onScan func(current, total int, file string), onEmbed func(info indexer.BatchProgressInfo), onIndexEvent func(event indexer.IndexProgressEvent), onRPG func(step string, current, total int), onActivity watchActivityObserver, onStats watchStatsObserver) error {
 	// Load configuration
 	cfg, err := config.Load(projectRoot)
 	if err != nil {
@@ -1051,7 +1026,7 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
 	// Run initial scan and build symbol index.
 	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
-	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, processorRegistry)
+	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, onIndexEvent, processorRegistry)
 	if err != nil {
 		return err
 	}
@@ -1217,6 +1192,7 @@ type watchSupervisorSessionRunner func(
 	onEvent watchSessionEventObserver,
 	onScan func(current, total int, file string),
 	onEmbed func(info indexer.BatchProgressInfo),
+	onIndexEvent func(event indexer.IndexProgressEvent),
 	onRPG func(step string, current, total int),
 	onActivity watchActivityObserver,
 	onStats watchStatsObserver,
@@ -1233,6 +1209,7 @@ type dynamicWatchSupervisorConfig struct {
 	eventObserver         watchSessionEventObserver
 	scanObserver          func(current, total int, file string)
 	embedObserver         func(info indexer.BatchProgressInfo)
+	indexEventObserver    func(event indexer.IndexProgressEvent)
 	rpgObserver           func(step string, current, total int)
 	activityObserver      watchActivityObserver
 	statsObserver         watchStatsObserver
@@ -1294,6 +1271,12 @@ func withWatchSupervisorScanObserver(observer func(current, total int, file stri
 func withWatchSupervisorEmbedObserver(observer func(info indexer.BatchProgressInfo)) dynamicWatchSupervisorOption {
 	return func(cfg *dynamicWatchSupervisorConfig) {
 		cfg.embedObserver = observer
+	}
+}
+
+func withWatchSupervisorIndexEventObserver(observer func(event indexer.IndexProgressEvent)) dynamicWatchSupervisorOption {
+	return func(cfg *dynamicWatchSupervisorConfig) {
+		cfg.indexEventObserver = observer
 	}
 }
 
@@ -1359,6 +1342,7 @@ func newDynamicWatchSupervisorConfig() dynamicWatchSupervisorConfig {
 			onEvent watchSessionEventObserver,
 			onScan func(current, total int, file string),
 			onEmbed func(info indexer.BatchProgressInfo),
+			onIndexEvent func(event indexer.IndexProgressEvent),
 			onRPG func(step string, current, total int),
 			onActivity watchActivityObserver,
 			onStats watchStatsObserver,
@@ -1367,7 +1351,7 @@ func newDynamicWatchSupervisorConfig() dynamicWatchSupervisorConfig {
 			if onEvent != nil {
 				observer = watchEventObserver(onEvent)
 			}
-			return watchProjectWithEventObserver(ctx, projectRoot, emb, isBackgroundChild, onReady, observer, onScan, onEmbed, onRPG, onActivity, onStats)
+			return watchProjectWithEventObserver(ctx, projectRoot, emb, isBackgroundChild, onReady, observer, onScan, onEmbed, onIndexEvent, onRPG, onActivity, onStats)
 		},
 		reconcileInterval: worktreeReconcileInterval,
 		retryBackoff:      computeWatchSessionRetryBackoff,
@@ -1429,6 +1413,7 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 			onEvent watchSessionEventObserver,
 			onScan func(current, total int, file string),
 			onEmbed func(info indexer.BatchProgressInfo),
+			onIndexEvent func(event indexer.IndexProgressEvent),
 			onRPG func(step string, current, total int),
 			onActivity watchActivityObserver,
 			onStats watchStatsObserver,
@@ -1437,7 +1422,7 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 			if onEvent != nil {
 				observer = watchEventObserver(onEvent)
 			}
-			return watchProjectWithEventObserver(ctx, projectRoot, emb, isBackgroundChild, onReady, observer, onScan, onEmbed, onRPG, onActivity, onStats)
+			return watchProjectWithEventObserver(ctx, projectRoot, emb, isBackgroundChild, onReady, observer, onScan, onEmbed, onIndexEvent, onRPG, onActivity, onStats)
 		}
 	}
 	if cfg.reconcileInterval <= 0 {
@@ -1543,6 +1528,7 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 				cfg.eventObserver,
 				cfg.scanObserver,
 				cfg.embedObserver,
+				cfg.indexEventObserver,
 				cfg.rpgObserver,
 				cfg.activityObserver,
 				cfg.statsObserver,
@@ -2219,7 +2205,68 @@ func isTracedLanguage(ext string, enabledLanguages []string) bool {
 	return false
 }
 
-// printProgress displays a progress bar for indexing
+// dispatchIndexProgressEvent fans index lifecycle events to UI observers, plain output, and logs.
+func dispatchIndexProgressEvent(
+	event indexer.IndexProgressEvent,
+	isBackgroundChild bool,
+	onScan func(current, total int, file string),
+	onEmbed func(info indexer.BatchProgressInfo),
+	onIndexEvent func(event indexer.IndexProgressEvent),
+) {
+	switch event.Kind {
+	case indexer.ProgressScan:
+		if onScan != nil {
+			onScan(event.Current, event.Total, event.Path)
+		} else if !isBackgroundChild {
+			printProgress(event.Current, event.Total, event.Path)
+		}
+	case indexer.ProgressEmbedding:
+		info := indexer.BatchProgressInfo{
+			BatchIndex:      event.BatchIndex,
+			TotalBatches:    event.TotalBatches,
+			CompletedChunks: event.CompletedChunks,
+			TotalChunks:     event.TotalChunks,
+			Retrying:        event.Retrying,
+			Attempt:         event.Attempt,
+			StatusCode:      event.StatusCode,
+		}
+		if onEmbed != nil {
+			onEmbed(info)
+		} else if !isBackgroundChild {
+			printBatchProgress(info)
+		}
+	case indexer.ProgressFileSelected:
+		// Plain mode without UI observers: show selection progress inline.
+		// Background mode relies on the finished summary (avoid per-file log spam).
+		if !isBackgroundChild && onScan == nil && onEmbed == nil {
+			printFileSelectionProgress(event.Current, event.Total, event.Path)
+		}
+	case indexer.ProgressFileFailed:
+		errText := ""
+		if event.Err != nil {
+			errText = event.Err.Error()
+		}
+		msg := fmt.Sprintf("Failed to index %s: %s", event.Path, errText)
+		if event.Reason != "" && errText == "" {
+			msg = fmt.Sprintf("Failed to index %s: %s", event.Path, event.Reason)
+		}
+		// Always log failures (plain, TUI host, and background).
+		log.Print(msg)
+		if !isBackgroundChild && onIndexEvent == nil {
+			watchProgressOutput.println(msg)
+		}
+	case indexer.ProgressFileRemoved:
+		if isBackgroundChild {
+			log.Printf("Removed from index: %s", event.Path)
+		}
+	}
+
+	if onIndexEvent != nil {
+		onIndexEvent(event)
+	}
+}
+
+// printProgress displays a progress bar for the scan/filter phase
 func printProgress(current, total int, filePath string) {
 	if total == 0 {
 		return
@@ -2240,7 +2287,19 @@ func printProgress(current, total int, filePath string) {
 		displayPath = "..." + filePath[len(filePath)-maxPathLen+3:]
 	}
 
-	watchProgressOutput.render(fmt.Sprintf("Indexing [%s] %3.0f%% (%d/%d) %s", bar, percent, current, total, displayPath))
+	watchProgressOutput.render(fmt.Sprintf("Scanning [%s] %3.0f%% (%d/%d) %s", bar, percent, current, total, displayPath))
+}
+
+func printFileSelectionProgress(current, total int, filePath string) {
+	if total == 0 {
+		return
+	}
+	maxPathLen := 35
+	displayPath := filePath
+	if len(filePath) > maxPathLen {
+		displayPath = "..." + filePath[len(filePath)-maxPathLen+3:]
+	}
+	watchProgressOutput.render(fmt.Sprintf("Selected  %d/%d %s", current, total, displayPath))
 }
 
 func printBatchProgress(info indexer.BatchProgressInfo) {
@@ -2773,7 +2832,7 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		tracedLanguages = config.DefaultConfig().Trace.EnabledLanguages
 	}
 
-	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, projectCfg.Watch.LastIndexTime, isBackgroundChild, nil, nil, processorRegistry)
+	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, projectCfg.Watch.LastIndexTime, isBackgroundChild, nil, nil, nil, processorRegistry)
 	if err != nil {
 		_ = symbolStore.Close()
 		return nil, nil, err

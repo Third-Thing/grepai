@@ -46,6 +46,19 @@ grepai is a semantic code search CLI tool that indexes code using vector embeddi
 4. **Watcher** (`watcher/watcher.go`) - Monitors filesystem for real-time incremental updates
 5. **Searcher** (`search/search.go`) - Embeds query and performs similarity search
 
+### Index progress events
+
+Full-index runs use `Indexer.IndexAllWithEvents` and emit `IndexProgressEvent` values (`indexer/progress.go`):
+
+- **Scan** — metadata walk and filtering (not the same as selection)
+- **FileSelected** — file needs indexing after filter
+- **Embedding** — aggregate chunk progress (batches may mix files)
+- **FileCompleted / FileFailed** — every selected file gets one terminal outcome
+- **FileRemoved** — orphaned index entry removed
+- **IndexFinished** — final stats
+
+Legacy `IndexAllWithProgress` / `IndexAllWithBatchProgress` adapt onto this stream. Existing chunks are replaced only after new embeddings succeed (`replaceFileData`).
+
 ### CLI Commands (cli/)
 
 - `init` - Creates `.grepai/config.yaml` with default configuration

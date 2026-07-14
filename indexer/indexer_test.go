@@ -798,9 +798,9 @@ func TestPrepareFileChunks(t *testing.T) {
 			}
 		}
 
-		// Verify DeleteByFile was called
-		if !mockStore.delByFileCalled {
-			t.Error("expected DeleteByFile to be called")
+		// prepareFileChunks must not delete existing chunks (delete-before-replace fix)
+		if mockStore.delByFileCalled {
+			t.Error("prepareFileChunks must not call DeleteByFile; replacement happens on save")
 		}
 	})
 

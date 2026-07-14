@@ -11,6 +11,7 @@ import (
 type progressModel struct {
 	scanBar    progress.Model
 	embedBar   progress.Model
+	fileBar    progress.Model
 	rpgNodeBar progress.Model
 	rpgEdgeBar progress.Model
 
@@ -19,6 +20,10 @@ type progressModel struct {
 
 	embedCurrent int
 	embedTotal   int
+
+	fileCurrent int
+	fileTotal   int
+	fileFailed  int
 
 	rpgNodeStep    string
 	rpgNodeCurrent int
@@ -45,6 +50,10 @@ func newProgressModel(theme tuiTheme) progressModel {
 	return progressModel{
 		scanBar:  scan,
 		embedBar: embed,
+		fileBar: progress.New(
+			progress.WithDefaultGradient(),
+			progress.WithoutPercentage(),
+		),
 
 		rpgNodeBar: progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage()),
 		rpgEdgeBar: progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage()),
@@ -74,6 +83,7 @@ func (m *progressModel) setSize(w int) {
 	}
 	m.scanBar.Width = available
 	m.embedBar.Width = available
+	m.fileBar.Width = available
 	m.rpgNodeBar.Width = available
 	m.rpgEdgeBar.Width = available
 }
@@ -86,6 +96,12 @@ func (m *progressModel) setScanProgress(current, total int) {
 func (m *progressModel) setEmbedProgress(current, total int) {
 	m.embedCurrent = current
 	m.embedTotal = total
+}
+
+func (m *progressModel) setFileProgress(current, total, failed int) {
+	m.fileCurrent = current
+	m.fileTotal = total
+	m.fileFailed = failed
 }
 
 func (m *progressModel) setRPGNodeProgress(step string, current, total int) {
@@ -114,6 +130,15 @@ func (m progressModel) View() string {
 	scanStatus := fmt.Sprintf("%d/%d", m.scanCurrent, m.scanTotal)
 	embedStatus := fmt.Sprintf("%d/%d", m.embedCurrent, m.embedTotal)
 
+	filePct := 0.0
+	if m.fileTotal > 0 {
+		filePct = float64(m.fileCurrent) / float64(m.fileTotal)
+	}
+	fileStatus := fmt.Sprintf("%d/%d", m.fileCurrent, m.fileTotal)
+	if m.fileFailed > 0 {
+		fileStatus = fmt.Sprintf("%d/%d (%d failed)", m.fileCurrent, m.fileTotal, m.fileFailed)
+	}
+
 	rpgNodePct := 0.0
 	if m.rpgNodeTotal > 0 {
 		rpgNodePct = float64(m.rpgNodeCurrent) / float64(m.rpgNodeTotal)
@@ -138,8 +163,16 @@ func (m progressModel) View() string {
 		m.theme.muted.Render(" "+embedStatus),
 	)
 
+	fileView := lipgloss.JoinHorizontal(lipgloss.Center,
+		m.theme.text.Width(6).Render("Files"),
+		m.fileBar.ViewAs(filePct),
+		m.theme.muted.Render(" "+fileStatus),
+	)
+
+	rows := []string{scanView, fileView, embedView}
+
 	if m.rpgNodeTotal == 0 && m.rpgEdgeTotal == 0 {
-		return lipgloss.JoinVertical(lipgloss.Left, scanView, embedView)
+		return lipgloss.JoinVertical(lipgloss.Left, rows...)
 	}
 
 	rpgNodeView := lipgloss.JoinHorizontal(lipgloss.Center,
@@ -154,5 +187,6 @@ func (m progressModel) View() string {
 		m.theme.muted.Render(" "+rpgEdgeStatus),
 	)
 
-	return lipgloss.JoinVertical(lipgloss.Left, scanView, embedView, rpgNodeView, rpgEdgeView)
+	rows = append(rows, rpgNodeView, rpgEdgeView)
+	return lipgloss.JoinVertical(lipgloss.Left, rows...)
 }

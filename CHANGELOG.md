@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Index progress events**: Unified `IndexProgressEvent` stream for full-index runs (`IndexAllWithEvents`) with scan, selection, embedding, completed/failed, removed, and finished kinds. Watch plain output, TUI, workspace, and background logs all consume the same events. Selected files always receive a terminal outcome; embedding progress stays aggregate for cross-file batches.
+
+### Fixed
+
+- **Delete-before-replace**: Indexing no longer deletes a file's existing chunks before replacement embeddings succeed. Failed reindexes keep the previous searchable entry. Zero-chunk files save document metadata so they are not re-selected forever.
+
+### Changed
+
+- Watch progress labels distinguish **Scanning**, **Files** (selected/completed), and **Embedding**. Initial scan summaries report selected, indexed, failed, removed, and skipped counts.
+
 ## [0.35.0] - 2026-03-16
 
 ### Added

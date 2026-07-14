@@ -53,6 +53,16 @@ type watchUIEmbedMsg struct {
 	status    int
 }
 
+type watchUIIndexEventMsg struct {
+	kind       indexer.IndexProgressKind
+	path       string
+	current    int
+	total      int
+	chunkCount int
+	reason     string
+	errText    string
+}
+
 type watchUIRPGMsg struct {
 	step    string
 	current int
@@ -130,12 +140,15 @@ type watchUIModel struct {
 	currentActivity string
 
 	// Stats
-	filesIndexed  int
-	chunksCreated int
-	filesRemoved  int
-	symbolCount   int
-	snapshots     map[string]watchStatsDelta
-	snapshotDrift map[string]watchStatsDelta
+	filesIndexed   int
+	chunksCreated  int
+	filesRemoved   int
+	filesSelected  int
+	filesCompleted int
+	filesFailed    int
+	symbolCount    int
+	snapshots      map[string]watchStatsDelta
+	snapshotDrift  map[string]watchStatsDelta
 
 	totalEvents int
 	lastSuccess time.Time
@@ -259,6 +272,49 @@ func (m watchUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.embedRetryInfo = ""
 		}
 
+	case watchUIIndexEventMsg:
+		switch msg.kind {
+		case indexer.ProgressFileSelected:
+			// One event fires per selected file, so counting events keeps the total
+			// consistent when several worktree sessions share this program. Reading
+			// msg.total would overwrite with the latest session's total while
+			// completed/failed keep accumulating across sessions.
+			m.filesSelected++
+			// Selection only establishes the total; outcomes advance the bar.
+			m.progress.setFileProgress(m.filesCompleted+m.filesFailed, m.filesSelected, m.filesFailed)
+			if msg.path != "" {
+				m.scanFile = msg.path
+				// The initial scan drives progress bars but not the live activity
+				// observer, so surface the current file here too.
+				m.currentActivity = "processing (" + filepath.Base(msg.path) + ")"
+			}
+			m.currentStep = 2
+		case indexer.ProgressFileCompleted:
+			m.filesCompleted++
+			m.progress.setFileProgress(m.filesCompleted+m.filesFailed, m.filesSelected, m.filesFailed)
+			if msg.path != "" {
+				m.currentActivity = "processing (" + filepath.Base(msg.path) + ")"
+			}
+		case indexer.ProgressFileFailed:
+			m.filesFailed++
+			m.progress.setFileProgress(m.filesCompleted+m.filesFailed, m.filesSelected, m.filesFailed)
+			errText := msg.errText
+			if errText == "" {
+				errText = msg.reason
+			}
+			m.ledger.addEntry(ledgerEntry{
+				at:    time.Now(),
+				level: "error",
+				text:  fmt.Sprintf("Failed %s: %s", msg.path, errText),
+			})
+		case indexer.ProgressFileRemoved:
+			m.ledger.addEntry(ledgerEntry{
+				at:    time.Now(),
+				level: "info",
+				text:  fmt.Sprintf("Removed %s", msg.path),
+			})
+		}
+
 	case watchUIRPGMsg:
 		if strings.Contains(msg.step, "node") || msg.step == "rpg-nodes" {
 			m.progress.setRPGNodeProgress(msg.step, msg.current, msg.total)
@@ -328,6 +384,9 @@ func (m watchUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case watchUIReadyMsg:
 		m.upsertSession(msg.projectRoot, "running", "steady")
+		// Initial scan finished for this session; leave the activity line at steady
+		// unless a live file event overwrites it.
+		m.currentActivity = "steady"
 		m.recomputeReadyProjects()
 		m.ensureSessionFocusValid()
 
@@ -734,8 +793,8 @@ func (m watchUIModel) renderProgressPanel(width, height int) string {
 	// Add other stats
 	lines = append(lines,
 		m.theme.text.Render(fmt.Sprintf("Symbol: %d extracted", m.symbolCount)),
-		m.theme.text.Render(fmt.Sprintf("Stats: indexed=%d chunks=%d removed=%d",
-			m.filesIndexed, m.chunksCreated, m.filesRemoved)),
+		m.theme.text.Render(fmt.Sprintf("Stats: selected=%d completed=%d failed=%d indexed=%d chunks=%d removed=%d",
+			m.filesSelected, m.filesCompleted, m.filesFailed, m.filesIndexed, m.chunksCreated, m.filesRemoved)),
 	)
 
 	if m.currentStep == 1 && m.scanFile != "" {
@@ -1005,7 +1064,10 @@ func (w *watchUILogForwarder) emitLine(line string) {
 
 func watchUILogLevel(line string) string {
 	lower := strings.ToLower(line)
-	if strings.Contains(lower, "error") || strings.Contains(lower, "failed") {
+	// Match "failed to" rather than a bare "failed" so count summaries like
+	// "Initial scan complete: ... 0 failed, ..." are not misclassified as errors.
+	// Every genuine error log in the codebase uses the "failed to <action>" form.
+	if strings.Contains(lower, "error") || strings.Contains(lower, "failed to") {
 		return "error"
 	}
 	if strings.Contains(lower, "warn") {
@@ -1201,9 +1263,33 @@ func runWatchUIWorker(ctx context.Context, p *tea.Program) (err error) {
 			p.Send(watchUIEmbedMsg{
 				completed: info.CompletedChunks,
 				total:     info.TotalChunks,
+				retrying:  info.Retrying,
+				attempt:   info.Attempt,
+				status:    info.StatusCode,
 			})
 			if info.TotalChunks > 0 && info.CompletedChunks < info.TotalChunks {
 				p.Send(watchUIPhaseMsg{current: 2}) // Embedding
+			}
+		}),
+		withWatchSupervisorIndexEventObserver(func(event indexer.IndexProgressEvent) {
+			switch event.Kind {
+			case indexer.ProgressFileSelected,
+				indexer.ProgressFileCompleted,
+				indexer.ProgressFileFailed,
+				indexer.ProgressFileRemoved:
+				errText := ""
+				if event.Err != nil {
+					errText = event.Err.Error()
+				}
+				p.Send(watchUIIndexEventMsg{
+					kind:       event.Kind,
+					path:       event.Path,
+					current:    event.Current,
+					total:      event.Total,
+					chunkCount: event.ChunkCount,
+					reason:     event.Reason,
+					errText:    errText,
+				})
 			}
 		}),
 		withWatchSupervisorRPGObserver(func(step string, current, total int) {

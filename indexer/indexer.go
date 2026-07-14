@@ -23,24 +23,26 @@ type Indexer struct {
 
 type IndexStats struct {
 	FilesIndexed  int
-	FilesSkipped  int
+	FilesSkipped  int // Pre-selection skips (scanner, mod-time, unreadable, etc.)
+	FilesFailed   int // Post-selection failures
+	FilesSelected int // Files that required indexing this run
 	ChunksCreated int
 	FilesRemoved  int
 	Duration      time.Duration
 	ScannedFiles  []FileMeta // All files found during scan (for reuse by callers)
 }
 
-// ProgressInfo contains progress information for indexing
+// ProgressInfo contains progress information for indexing (legacy scan callback).
 type ProgressInfo struct {
 	Current     int    // Current file number (1-indexed)
 	Total       int    // Total number of files
 	CurrentFile string // Path of current file being processed
 }
 
-// ProgressCallback is called for each file during indexing
+// ProgressCallback is called during the scan/filter phase (legacy API).
 type ProgressCallback func(info ProgressInfo)
 
-// BatchProgressInfo contains progress information for batch embedding
+// BatchProgressInfo contains progress information for batch embedding (legacy API).
 type BatchProgressInfo struct {
 	BatchIndex      int  // Current batch index (0-indexed)
 	TotalBatches    int  // Total number of batches
@@ -51,7 +53,7 @@ type BatchProgressInfo struct {
 	StatusCode      int  // HTTP status code when retrying (429 = rate limited, 5xx = server error)
 }
 
-// BatchProgressCallback is called for batch embedding progress and retry visibility
+// BatchProgressCallback is called for batch embedding progress and retry visibility (legacy API).
 type BatchProgressCallback func(info BatchProgressInfo)
 
 func NewIndexer(
@@ -81,17 +83,29 @@ func NewIndexer(
 
 // IndexAll performs a full index of the project (no progress reporting)
 func (idx *Indexer) IndexAll(ctx context.Context) (*IndexStats, error) {
-	return idx.IndexAllWithProgress(ctx, nil)
+	return idx.IndexAllWithEvents(ctx, nil)
 }
 
-// IndexAllWithProgress performs a full index with progress reporting
+// IndexAllWithProgress performs a full index with legacy scan progress reporting.
 func (idx *Indexer) IndexAllWithProgress(ctx context.Context, onProgress ProgressCallback) (*IndexStats, error) {
 	return idx.IndexAllWithBatchProgress(ctx, onProgress, nil)
 }
 
-// IndexAllWithBatchProgress performs a full index with both file and batch progress reporting.
-// When the embedder implements BatchEmbedder, files are processed in parallel using cross-file batching.
+// IndexAllWithBatchProgress performs a full index with legacy scan and batch progress reporting.
+// Prefer IndexAllWithEvents for new callers.
 func (idx *Indexer) IndexAllWithBatchProgress(ctx context.Context, onProgress ProgressCallback, onBatchProgress BatchProgressCallback) (*IndexStats, error) {
+	return idx.IndexAllWithEvents(ctx, adaptProgressCallbacks(onProgress, onBatchProgress))
+}
+
+// IndexAllWithEvents performs a full index and emits unified lifecycle events.
+//
+// Guarantees:
+//   - ProgressFileSelected fires only after filtering confirms the file requires indexing.
+//   - ProgressFileCompleted fires only after chunks and document metadata are stored.
+//   - Every selected file receives completed or failed.
+//   - Embedding progress is aggregate (batches may mix chunks from several files).
+//   - Unchanged files and pre-selection filter skips do not emit file outcome events.
+func (idx *Indexer) IndexAllWithEvents(ctx context.Context, onEvent IndexProgressCallback) (*IndexStats, error) {
 	start := time.Now()
 	stats := &IndexStats{}
 
@@ -117,14 +131,12 @@ func (idx *Indexer) IndexAllWithBatchProgress(ctx context.Context, onProgress Pr
 	// Filter files that need indexing
 	filesToIndex := make([]FileInfo, 0, len(fileMetas))
 	for i, fileMeta := range fileMetas {
-		// Report progress for scanning phase
-		if onProgress != nil {
-			onProgress(ProgressInfo{
-				Current:     i + 1,
-				Total:       len(fileMetas),
-				CurrentFile: fileMeta.Path,
-			})
-		}
+		emitProgress(onEvent, IndexProgressEvent{
+			Kind:    ProgressScan,
+			Path:    fileMeta.Path,
+			Current: i + 1,
+			Total:   len(fileMetas),
+		})
 
 		// Fetch the document once — used by both the mod-time gate and hash check.
 		doc, err := idx.store.GetDocument(ctx, fileMeta.Path)
@@ -158,51 +170,77 @@ func (idx *Indexer) IndexAllWithBatchProgress(ctx context.Context, onProgress Pr
 			continue
 		}
 
-		if doc != nil && doc.Hash == file.Hash && len(doc.ChunkIDs) > 0 {
+		// Unchanged content: no selection event (pre-selection silence).
+		// Hash match alone is enough — empty ChunkIDs after a successful zero-chunk
+		// index must not re-select the file forever.
+		if doc != nil && doc.Hash == file.Hash {
 			delete(existingMap, fileMeta.Path)
-			continue // File unchanged and has chunks
+			continue
 		}
 
 		filesToIndex = append(filesToIndex, *file)
 		delete(existingMap, fileMeta.Path)
 	}
 
+	stats.FilesSelected = len(filesToIndex)
+	for i, file := range filesToIndex {
+		emitProgress(onEvent, IndexProgressEvent{
+			Kind:    ProgressFileSelected,
+			Path:    file.Path,
+			Current: i + 1,
+			Total:   len(filesToIndex),
+		})
+	}
+
 	// Index files using batch processing if available, otherwise sequentially
 	if batchEmbedder, ok := idx.embedder.(embedder.BatchEmbedder); ok && len(filesToIndex) > 0 {
-		indexed, chunks, err := idx.indexFilesBatched(ctx, filesToIndex, batchEmbedder, onBatchProgress)
-		if err != nil {
-			return nil, err
-		}
+		indexed, chunks, failed, err := idx.indexFilesBatched(ctx, filesToIndex, batchEmbedder, onEvent)
 		stats.FilesIndexed = indexed
 		stats.ChunksCreated = chunks
+		stats.FilesFailed = failed
+		if err != nil {
+			stats.Duration = time.Since(start)
+			emitProgress(onEvent, IndexProgressEvent{Kind: ProgressIndexFinished, Stats: stats})
+			return stats, err
+		}
 	} else if len(filesToIndex) > 0 {
 		// Sequential indexing for non-batch embedders (e.g., Ollama)
 		total := len(filesToIndex)
 		for i, file := range filesToIndex {
-			if onBatchProgress != nil {
-				onBatchProgress(BatchProgressInfo{
-					BatchIndex:      i,
-					TotalBatches:    total,
-					CompletedChunks: i,
-					TotalChunks:     total,
-				})
-			}
+			emitProgress(onEvent, IndexProgressEvent{
+				Kind:            ProgressEmbedding,
+				BatchIndex:      i,
+				TotalBatches:    total,
+				CompletedChunks: i,
+				TotalChunks:     total,
+			})
 			chunks, err := idx.IndexFile(ctx, file)
 			if err != nil {
 				log.Printf("Failed to index %s: %v", file.Path, err)
+				stats.FilesFailed++
+				emitProgress(onEvent, IndexProgressEvent{
+					Kind:   ProgressFileFailed,
+					Path:   file.Path,
+					Err:    err,
+					Reason: "index_failed",
+				})
 				continue
 			}
 			stats.FilesIndexed++
 			stats.ChunksCreated += chunks
-		}
-		if onBatchProgress != nil {
-			onBatchProgress(BatchProgressInfo{
-				BatchIndex:      total,
-				TotalBatches:    total,
-				CompletedChunks: total,
-				TotalChunks:     total,
+			emitProgress(onEvent, IndexProgressEvent{
+				Kind:       ProgressFileCompleted,
+				Path:       file.Path,
+				ChunkCount: chunks,
 			})
 		}
+		emitProgress(onEvent, IndexProgressEvent{
+			Kind:            ProgressEmbedding,
+			BatchIndex:      total,
+			TotalBatches:    total,
+			CompletedChunks: total,
+			TotalChunks:     total,
+		})
 	}
 
 	// Remove deleted files
@@ -212,9 +250,14 @@ func (idx *Indexer) IndexAllWithBatchProgress(ctx context.Context, onProgress Pr
 			continue
 		}
 		stats.FilesRemoved++
+		emitProgress(onEvent, IndexProgressEvent{
+			Kind: ProgressFileRemoved,
+			Path: path,
+		})
 	}
 
 	stats.Duration = time.Since(start)
+	emitProgress(onEvent, IndexProgressEvent{Kind: ProgressIndexFinished, Stats: stats})
 	return stats, nil
 }
 
@@ -227,8 +270,9 @@ type fileChunkData struct {
 	source     string
 }
 
-// prepareFileChunks processes files by deleting existing chunks and creating new chunks.
-// Returns the file data for storage and the file chunks for embedding.
+// prepareFileChunks creates new chunks for embedding without deleting existing store data.
+// Replacement of old chunks happens only in saveFileData after embeddings succeed.
+// Files that produce no chunks are omitted from the returned slices (caller completes them).
 func (idx *Indexer) prepareFileChunks(
 	ctx context.Context,
 	files []FileInfo,
@@ -237,10 +281,6 @@ func (idx *Indexer) prepareFileChunks(
 	fileChunks := make([]embedder.FileChunks, 0, len(files))
 
 	for i, file := range files {
-		if err := idx.store.DeleteByFile(ctx, file.Path); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete existing chunks for %s: %w", file.Path, err)
-		}
-
 		embedContent, lineMap := idx.embeddingContent(ctx, file)
 		chunkInfos := idx.chunker.ChunkWithContext(file.Path, embedContent)
 		if len(chunkInfos) == 0 {
@@ -292,27 +332,45 @@ func createStoreChunks(chunkInfos []ChunkInfo, embeddings [][]float32, now time.
 	return chunks, chunkIDs
 }
 
-// saveFileData saves chunks and document metadata for a single file.
+// saveFileData replaces a file's store entry only after new data is ready.
+// Old chunks are deleted immediately before saving new chunks and document metadata,
+// so a failed embed never removes a previously usable entry.
 func (idx *Indexer) saveFileData(ctx context.Context, fd fileChunkData, chunks []store.Chunk, chunkIDs []string) error {
-	if err := idx.store.SaveChunks(ctx, chunks); err != nil {
-		return fmt.Errorf("failed to save chunks for %s: %w", fd.file.Path, err)
+	return idx.replaceFileData(ctx, fd.file, chunks, chunkIDs)
+}
+
+// replaceFileData deletes existing chunks for the file, then saves new chunks (if any)
+// and document metadata. Call only after embeddings succeed (or for intentional zero-chunk completion).
+func (idx *Indexer) replaceFileData(ctx context.Context, file FileInfo, chunks []store.Chunk, chunkIDs []string) error {
+	if err := idx.store.DeleteByFile(ctx, file.Path); err != nil {
+		return fmt.Errorf("failed to delete existing chunks for %s: %w", file.Path, err)
+	}
+
+	if len(chunks) > 0 {
+		if err := idx.store.SaveChunks(ctx, chunks); err != nil {
+			return fmt.Errorf("failed to save chunks for %s: %w", file.Path, err)
+		}
 	}
 
 	doc := store.Document{
-		Path:     fd.file.Path,
-		Hash:     fd.file.Hash,
-		ModTime:  time.Unix(fd.file.ModTime, 0),
+		Path:     file.Path,
+		Hash:     file.Hash,
+		ModTime:  time.Unix(file.ModTime, 0),
 		ChunkIDs: chunkIDs,
+	}
+	if chunkIDs == nil {
+		doc.ChunkIDs = []string{}
 	}
 
 	if err := idx.store.SaveDocument(ctx, doc); err != nil {
-		return fmt.Errorf("failed to save document for %s: %w", fd.file.Path, err)
+		return fmt.Errorf("failed to save document for %s: %w", file.Path, err)
 	}
 
 	return nil
 }
 
 // wrapBatchProgress creates an embedder.BatchProgress callback from BatchProgressCallback.
+// Kept for tests and any direct legacy callers.
 func wrapBatchProgress(onProgress BatchProgressCallback) embedder.BatchProgress {
 	if onProgress == nil {
 		return nil
@@ -332,20 +390,75 @@ func wrapBatchProgress(onProgress BatchProgressCallback) embedder.BatchProgress 
 
 // indexFilesBatched indexes multiple files using cross-file batch embedding.
 // It collects chunks from all files, forms batches, embeds them in parallel,
-// then maps results back and stores them.
+// then maps results back and stores them. Existing chunks are replaced only on save.
 func (idx *Indexer) indexFilesBatched(
 	ctx context.Context,
 	files []FileInfo,
 	batchEmb embedder.BatchEmbedder,
-	onProgress BatchProgressCallback,
-) (filesIndexed int, chunksCreated int, err error) {
+	onEvent IndexProgressCallback,
+) (filesIndexed int, chunksCreated int, filesFailed int, err error) {
 	fileData, fileChunks, err := idx.prepareFileChunks(ctx, files)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
+	}
+
+	// Track which selected files still need a terminal outcome.
+	pending := make(map[int]string, len(files))
+	for i, file := range files {
+		pending[i] = file.Path
+	}
+
+	failRemaining := func(cause error, reason string) {
+		for idxKey, path := range pending {
+			filesFailed++
+			emitProgress(onEvent, IndexProgressEvent{
+				Kind:   ProgressFileFailed,
+				Path:   path,
+				Err:    cause,
+				Reason: reason,
+			})
+			delete(pending, idxKey)
+		}
+	}
+
+	completeZeroChunkFiles := func() error {
+		prepared := make(map[int]bool, len(fileData))
+		for _, fd := range fileData {
+			prepared[fd.fileIndex] = true
+		}
+		for i, file := range files {
+			if prepared[i] {
+				continue
+			}
+			if err := idx.replaceFileData(ctx, file, nil, nil); err != nil {
+				filesFailed++
+				emitProgress(onEvent, IndexProgressEvent{
+					Kind:   ProgressFileFailed,
+					Path:   file.Path,
+					Err:    err,
+					Reason: "save_failed",
+				})
+				delete(pending, i)
+				return err
+			}
+			filesIndexed++
+			emitProgress(onEvent, IndexProgressEvent{
+				Kind:       ProgressFileCompleted,
+				Path:       file.Path,
+				ChunkCount: 0,
+			})
+			delete(pending, i)
+		}
+		return nil
+	}
+
+	if err := completeZeroChunkFiles(); err != nil {
+		failRemaining(err, "aborted")
+		return filesIndexed, chunksCreated, filesFailed, err
 	}
 
 	if len(fileChunks) == 0 {
-		return 0, 0, nil
+		return filesIndexed, chunksCreated, filesFailed, nil
 	}
 
 	// Check embedding cache for content-addressed deduplication
@@ -403,25 +516,41 @@ func (idx *Indexer) indexFilesBatched(
 		log.Printf("Reused %d cached embeddings across %d files", totalCacheHits, len(preFilledFiles))
 	}
 
-	// Save fully-cached files immediately
+	// Save fully-cached files immediately (same selected/completed reporting as network embed).
 	now := time.Now()
 	for _, pf := range preFilledFiles {
 		fd := fileData[pf.fdIndex]
 		idx.remapChunksToSource(fd.chunkInfos, fd.file.Path, fd.source, fd.lineMap)
 		chunks, chunkIDs := createStoreChunks(fd.chunkInfos, pf.vectors, now)
 		if err := idx.saveFileData(ctx, fd, chunks, chunkIDs); err != nil {
-			return filesIndexed, chunksCreated, err
+			filesFailed++
+			emitProgress(onEvent, IndexProgressEvent{
+				Kind:   ProgressFileFailed,
+				Path:   fd.file.Path,
+				Err:    err,
+				Reason: "save_failed",
+			})
+			delete(pending, fd.fileIndex)
+			failRemaining(err, "aborted")
+			return filesIndexed, chunksCreated, filesFailed, err
 		}
 		filesIndexed++
 		chunksCreated += len(chunks)
+		emitProgress(onEvent, IndexProgressEvent{
+			Kind:       ProgressFileCompleted,
+			Path:       fd.file.Path,
+			ChunkCount: len(chunks),
+		})
+		delete(pending, fd.fileIndex)
 	}
 
 	// Embed remaining (non-cached) files
 	if len(remainingFileChunks) > 0 {
 		batches := embedder.FormBatches(remainingFileChunks)
-		results, err := batchEmb.EmbedBatches(ctx, batches, wrapBatchProgress(onProgress))
-		if err != nil {
-			return filesIndexed, chunksCreated, fmt.Errorf("failed to embed batches: %w", err)
+		results, embErr := batchEmb.EmbedBatches(ctx, batches, wrapEventBatchProgress(onEvent))
+		if embErr != nil {
+			failRemaining(embErr, "embed_failed")
+			return filesIndexed, chunksCreated, filesFailed, fmt.Errorf("failed to embed batches: %w", embErr)
 		}
 
 		fileEmbeddings := embedder.MapResultsToFiles(batches, results, len(files))
@@ -429,39 +558,68 @@ func (idx *Indexer) indexFilesBatched(
 		for _, fd := range remainingFileData {
 			embeddings := fileEmbeddings[fd.fileIndex]
 			if len(embeddings) != len(fd.chunkInfos) {
-				log.Printf("Warning: embedding count mismatch for %s: got %d, expected %d",
-					fd.file.Path, len(embeddings), len(fd.chunkInfos))
+				mismatch := fmt.Errorf("embedding count mismatch: got %d, expected %d",
+					len(embeddings), len(fd.chunkInfos))
+				log.Printf("Warning: embedding count mismatch for %s: %v", fd.file.Path, mismatch)
+				filesFailed++
+				emitProgress(onEvent, IndexProgressEvent{
+					Kind:   ProgressFileFailed,
+					Path:   fd.file.Path,
+					Err:    mismatch,
+					Reason: "embedding_mismatch",
+				})
+				delete(pending, fd.fileIndex)
 				continue
 			}
 			idx.remapChunksToSource(fd.chunkInfos, fd.file.Path, fd.source, fd.lineMap)
 			chunks, chunkIDs := createStoreChunks(fd.chunkInfos, embeddings, now)
 			if err := idx.saveFileData(ctx, fd, chunks, chunkIDs); err != nil {
-				return filesIndexed, chunksCreated, err
+				filesFailed++
+				emitProgress(onEvent, IndexProgressEvent{
+					Kind:   ProgressFileFailed,
+					Path:   fd.file.Path,
+					Err:    err,
+					Reason: "save_failed",
+				})
+				delete(pending, fd.fileIndex)
+				failRemaining(err, "aborted")
+				return filesIndexed, chunksCreated, filesFailed, err
 			}
 			filesIndexed++
 			chunksCreated += len(chunks)
+			emitProgress(onEvent, IndexProgressEvent{
+				Kind:       ProgressFileCompleted,
+				Path:       fd.file.Path,
+				ChunkCount: len(chunks),
+			})
+			delete(pending, fd.fileIndex)
 		}
 	}
 
-	return filesIndexed, chunksCreated, nil
+	// Any leftover pending files should not happen; mark failed for accounting.
+	if len(pending) > 0 {
+		failRemaining(fmt.Errorf("file not completed"), "incomplete")
+	}
+
+	return filesIndexed, chunksCreated, filesFailed, nil
 }
 
 // maxReChunkAttempts is the maximum number of times we'll try to re-chunk
 // before giving up on a file.
 const maxReChunkAttempts = 3
 
-// IndexFile indexes a single file
+// IndexFile indexes a single file. Existing chunks are replaced only after
+// embeddings succeed, so a failed reindex keeps the previous usable entry.
 func (idx *Indexer) IndexFile(ctx context.Context, file FileInfo) (int, error) {
-	// Remove existing chunks for this file
-	if err := idx.store.DeleteByFile(ctx, file.Path); err != nil {
-		return 0, fmt.Errorf("failed to delete existing chunks: %w", err)
-	}
-
 	embedContent, lineMap := idx.embeddingContent(ctx, file)
 
 	// Chunk the file
 	chunkInfos := idx.chunker.ChunkWithContext(file.Path, embedContent)
 	if len(chunkInfos) == 0 {
+		// Intentional empty result: clear old chunks and record hash so we do not re-select forever.
+		if err := idx.replaceFileData(ctx, file, nil, nil); err != nil {
+			return 0, err
+		}
 		return 0, nil
 	}
 
@@ -486,6 +644,7 @@ func (idx *Indexer) IndexFile(ctx context.Context, file FileInfo) (int, error) {
 		var err error
 		uncachedVectors, finalUncachedChunks, err = idx.embedWithReChunking(ctx, uncachedChunks)
 		if err != nil {
+			// Do not delete existing chunks on embed failure.
 			return 0, fmt.Errorf("failed to embed chunks: %w", err)
 		}
 	}
@@ -557,21 +716,9 @@ func (idx *Indexer) IndexFile(ctx context.Context, file FileInfo) (int, error) {
 		chunkIDs[i] = info.ID
 	}
 
-	// Save chunks
-	if err := idx.store.SaveChunks(ctx, chunks); err != nil {
-		return 0, fmt.Errorf("failed to save chunks: %w", err)
-	}
-
-	// Save document metadata
-	doc := store.Document{
-		Path:     file.Path,
-		Hash:     file.Hash,
-		ModTime:  time.Unix(file.ModTime, 0),
-		ChunkIDs: chunkIDs,
-	}
-
-	if err := idx.store.SaveDocument(ctx, doc); err != nil {
-		return 0, fmt.Errorf("failed to save document: %w", err)
+	// Replace only after embeddings succeeded.
+	if err := idx.replaceFileData(ctx, file, chunks, chunkIDs); err != nil {
+		return 0, err
 	}
 
 	return len(chunks), nil
@@ -733,8 +880,10 @@ func (idx *Indexer) NeedsReindex(ctx context.Context, path string, hash string) 
 		return true, nil
 	}
 
-	// Reindex if hash changed OR if document has no chunks (prior indexing failed)
-	if doc.Hash != hash || len(doc.ChunkIDs) == 0 {
+	// Reindex only when content hash changed. Empty ChunkIDs after a successful
+	// zero-chunk index is a terminal state, not a failure signal. Failed embeds
+	// no longer clear existing chunks, so ghost-empty recovery is not needed here.
+	if doc.Hash != hash {
 		return true, nil
 	}
 
