@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dropped events no longer counted as failures**: Dropped filesystem events now report under a separate `dropped` counter in the watcher status instead of inflating `failed`. This stops `grepai status --wait` from aborting with a stale "indexing error" when the watcher drops an event during the wait.
 - **Delete-before-replace**: Indexing no longer deletes a file's existing chunks before replacement embeddings succeed. Failed reindexes keep the previous searchable entry. Zero-chunk files save document metadata so they are not re-selected forever.
 
 ### Changed

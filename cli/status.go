@@ -969,7 +969,7 @@ func formatOptionalBool(value *bool) string {
 }
 
 func formatWork(work watchstatus.Work) string {
-	return fmt.Sprintf("queued=%d active=%d failed=%d retries=%d", work.Queued, work.Active, work.Failed, work.Retries)
+	return fmt.Sprintf("queued=%d active=%d failed=%d dropped=%d retries=%d", work.Queued, work.Active, work.Failed, work.Dropped, work.Retries)
 }
 
 func formatFailure(failure *watchstatus.Failure) string {

@@ -32,7 +32,7 @@ func (e *errStatusWaitTimeout) Error() string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("status wait timed out after %s waiting for %s", e.Timeout, e.Waiting))
 	if e.State != "" {
-		b.WriteString(fmt.Sprintf(" (state=%s queued=%d active=%d watcher_running=%t)", e.State, e.Work.Queued, e.Work.Active, e.Running))
+		b.WriteString(fmt.Sprintf(" (state=%s queued=%d active=%d dropped=%d watcher_running=%t)", e.State, e.Work.Queued, e.Work.Active, e.Work.Dropped, e.Running))
 	}
 	if e.LastFail != nil {
 		b.WriteString("; last failure: ")

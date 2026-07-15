@@ -52,6 +52,7 @@ type Work struct {
 	Queued  int `json:"queued"`
 	Active  int `json:"active"`
 	Failed  int `json:"failed"`
+	Dropped int `json:"dropped"`
 	Retries int `json:"retries"`
 }
 

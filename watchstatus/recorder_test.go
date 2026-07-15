@@ -147,6 +147,34 @@ func TestNewRecorderPreservesDurableAndHistoricalFields(t *testing.T) {
 	}
 }
 
+func TestObserveQueueCountsDropsSeparatelyFromFailures(t *testing.T) {
+	root := t.TempDir()
+	recorder, err := NewRecorder(root, Project{
+		Root:         root,
+		IndexPath:    root + "/.grepai/index.gob",
+		StoreBackend: "gob",
+	}, ConfigIdentity{Hash: "config"})
+	if err != nil {
+		t.Fatalf("NewRecorder failed: %v", err)
+	}
+
+	eventTime := time.Date(2026, time.July, 14, 12, 0, 0, 0, time.UTC)
+	if err := recorder.ObserveQueue(eventTime, 3, 2); err != nil {
+		t.Fatalf("ObserveQueue failed: %v", err)
+	}
+
+	got := recorder.Snapshot()
+	if got.Work.Dropped != 2 {
+		t.Fatalf("dropped = %d, want 2", got.Work.Dropped)
+	}
+	if got.Work.Failed != 0 {
+		t.Fatalf("failed = %d, want 0 (drops must not count as failures)", got.Work.Failed)
+	}
+	if got.LastFailure != nil {
+		t.Fatalf("last failure = %+v, want nil", got.LastFailure)
+	}
+}
+
 func TestShortErrorFlattensAndTruncates(t *testing.T) {
 	message := "first line\n" + strings.Repeat("x", 300)
 	got := ShortError(errors.New(message))

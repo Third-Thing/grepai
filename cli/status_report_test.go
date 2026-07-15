@@ -69,7 +69,7 @@ func TestBuildStatusReportUsesDurableMetadata(t *testing.T) {
 		"Newest indexed source mtime:",
 		"Index saved at:",
 		"Index generation: 1",
-		"Pending work: queued=0 active=0 failed=0 retries=0",
+		"Pending work: queued=0 active=0 failed=0 dropped=0 retries=0",
 	} {
 		if !strings.Contains(text, expected) {
 			t.Errorf("summary missing %q: %s", expected, text)

@@ -217,6 +217,75 @@ func TestNewFailureSinceBaseline(t *testing.T) {
 	}
 }
 
+func TestNewFailureSinceIgnoresDroppedEvents(t *testing.T) {
+	// A sticky failure from before the wait, plus a dropped event during it.
+	old := &watchstatus.Failure{
+		Stage: "index",
+		Time:  time.Date(2026, 7, 14, 10, 0, 0, 0, time.UTC),
+		Error: "old",
+	}
+	baseline := captureWaitBaseline(watchstatus.Report{
+		Work:        watchstatus.Work{Failed: 1},
+		LastFailure: old,
+	})
+
+	// Dropped rises but Failed does not, and LastFailure is unchanged.
+	// This must not be treated as a new indexing failure.
+	if f := newFailureSince(watchstatus.Report{
+		Work:        watchstatus.Work{Failed: 1, Dropped: 3},
+		LastFailure: old,
+	}, baseline); f != nil {
+		t.Fatalf("dropped events must not count as an indexing failure: %+v", f)
+	}
+}
+
+func TestRunStatusWaitLoopIgnoresDroppedEvents(t *testing.T) {
+	// The watcher drops an event during the wait while still converging to
+	// steady. The wait must succeed, not abort with an indexing error.
+	steady := watchstatus.StateSteady
+	indexing := watchstatus.StateIndexing
+	sticky := &watchstatus.Failure{
+		Stage: "index",
+		Time:  time.Date(2026, 7, 14, 10, 0, 0, 0, time.UTC),
+		Error: "old",
+	}
+	reports := []watchstatus.Report{
+		{
+			Watcher:     watchstatus.RuntimeWatcher{Running: true, State: &indexing},
+			Work:        watchstatus.Work{Active: 1, Failed: 1},
+			LastFailure: sticky,
+		},
+		{
+			Watcher:     watchstatus.RuntimeWatcher{Running: true, State: &indexing},
+			Work:        watchstatus.Work{Active: 1, Failed: 1, Dropped: 2},
+			LastFailure: sticky,
+		},
+		{
+			Watcher:     watchstatus.RuntimeWatcher{Running: true, State: &steady},
+			Work:        watchstatus.Work{Failed: 1, Dropped: 2},
+			LastFailure: sticky,
+		},
+	}
+	calls := 0
+	clock := waitPollClock{now: time.Now, sleep: func(time.Duration) {}}
+	err := runStatusWaitLoop(
+		context.Background(),
+		statusWaitRequest{Steady: true, Timeout: time.Minute, Interval: time.Millisecond},
+		func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+			r := reports[calls]
+			if calls < len(reports)-1 {
+				calls++
+			}
+			return r, nil, func() {}, nil
+		},
+		clock,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("wait should succeed despite dropped events: %v", err)
+	}
+}
+
 func TestRunStatusWaitLoopSteady(t *testing.T) {
 	steady := watchstatus.StateSteady
 	indexing := watchstatus.StateIndexing

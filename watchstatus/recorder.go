@@ -36,6 +36,7 @@ func NewRecorder(projectRoot string, project Project, identity ConfigIdentity) (
 		snapshot.LastEventAt = previous.LastEventAt
 		snapshot.LastFailure = previous.LastFailure
 		snapshot.Work.Failed = previous.Work.Failed
+		snapshot.Work.Dropped = previous.Work.Dropped
 		snapshot.Work.Retries = previous.Work.Retries
 	}
 	snapshot.Watcher.PID = os.Getpid()
@@ -113,8 +114,11 @@ func (r *Recorder) ObserveQueue(lastEvent time.Time, queued, dropped int) error 
 			snapshot.LastEventAt = timePointer(lastEvent.UTC())
 		}
 		snapshot.Work.Queued = queued
+		// Dropped events are not indexing failures, so they get their own
+		// counter. Folding them into Work.Failed would inflate the reported
+		// failure count and make status --wait abort as if indexing had failed.
 		if dropped > r.dropped {
-			snapshot.Work.Failed += dropped - r.dropped
+			snapshot.Work.Dropped += dropped - r.dropped
 			r.dropped = dropped
 		}
 	})
