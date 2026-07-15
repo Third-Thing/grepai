@@ -271,12 +271,12 @@ func TestRunStatusWaitLoopIgnoresDroppedEvents(t *testing.T) {
 	err := runStatusWaitLoop(
 		context.Background(),
 		statusWaitRequest{Steady: true, Timeout: time.Minute, Interval: time.Millisecond},
-		func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+		func(context.Context) (watchstatus.Report, store.VectorStore, error) {
 			r := reports[calls]
 			if calls < len(reports)-1 {
 				calls++
 			}
-			return r, nil, func() {}, nil
+			return r, nil, nil
 		},
 		clock,
 		nil,
@@ -311,12 +311,12 @@ func TestRunStatusWaitLoopSteady(t *testing.T) {
 		Timeout:  time.Minute,
 		Interval: 10 * time.Millisecond,
 	}
-	err := runStatusWaitLoop(context.Background(), req, func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+	err := runStatusWaitLoop(context.Background(), req, func(context.Context) (watchstatus.Report, store.VectorStore, error) {
 		r := reports[calls]
 		if calls < len(reports)-1 {
 			calls++
 		}
-		return r, nil, func() {}, nil
+		return r, nil, nil
 	}, clock, nil)
 	if err != nil {
 		t.Fatalf("wait: %v", err)
@@ -341,10 +341,10 @@ func TestRunStatusWaitLoopTimeout(t *testing.T) {
 		Timeout:  50 * time.Millisecond,
 		Interval: 20 * time.Millisecond,
 	}
-	err := runStatusWaitLoop(context.Background(), req, func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+	err := runStatusWaitLoop(context.Background(), req, func(context.Context) (watchstatus.Report, store.VectorStore, error) {
 		return watchstatus.Report{
 			Watcher: watchstatus.RuntimeWatcher{Running: true, State: &indexing},
-		}, nil, func() {}, nil
+		}, nil, nil
 	}, clock, nil)
 	var timeout *errStatusWaitTimeout
 	if !errors.As(err, &timeout) {
@@ -363,13 +363,13 @@ func TestRunStatusWaitLoopIndexingError(t *testing.T) {
 		Steady:   true,
 		Timeout:  time.Minute,
 		Interval: time.Millisecond,
-	}, func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+	}, func(context.Context) (watchstatus.Report, store.VectorStore, error) {
 		calls++
 		if calls == 1 {
 			return watchstatus.Report{
 				Watcher: watchstatus.RuntimeWatcher{Running: true, State: &steady},
 				Work:    watchstatus.Work{Active: 1},
-			}, nil, func() {}, nil
+			}, nil, nil
 		}
 		file := "a.go"
 		return watchstatus.Report{
@@ -381,7 +381,7 @@ func TestRunStatusWaitLoopIndexingError(t *testing.T) {
 				Time:  failTime,
 				Error: "embed failed",
 			},
-		}, nil, func() {}, nil
+		}, nil, nil
 	}, waitPollClock{
 		now:   time.Now,
 		sleep: func(time.Duration) {},
@@ -401,10 +401,10 @@ func TestRunStatusWaitLoopWatcherNotRunning(t *testing.T) {
 		Steady:   true,
 		Timeout:  time.Minute,
 		Interval: time.Millisecond,
-	}, func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+	}, func(context.Context) (watchstatus.Report, store.VectorStore, error) {
 		return watchstatus.Report{
 			Watcher: watchstatus.RuntimeWatcher{Running: false, State: &indexing},
-		}, nil, func() {}, nil
+		}, nil, nil
 	}, realWaitClock(), nil)
 	var werr *errStatusWaitWatcher
 	if !errors.As(err, &werr) {
@@ -422,19 +422,57 @@ func TestRunStatusWaitLoopIndexed(t *testing.T) {
 		After:    after,
 		Timeout:  time.Minute,
 		Interval: time.Millisecond,
-	}, func(context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+	}, func(context.Context) (watchstatus.Report, store.VectorStore, error) {
 		calls++
 		if calls == 2 {
 			_ = st.SaveDocument(ctx, store.Document{Path: "file.go", ModTime: after})
 		}
 		return watchstatus.Report{
 			Watcher: watchstatus.RuntimeWatcher{Running: true},
-		}, st, func() {}, nil
+		}, st, nil
 	}, waitPollClock{now: time.Now, sleep: func(time.Duration) {}}, nil)
 	if err != nil {
 		t.Fatalf("wait indexed: %v", err)
 	}
 	if calls < 2 {
 		t.Fatalf("calls = %d", calls)
+	}
+}
+
+// refreshStatusStore must surface another process's durable write on the same
+// store instance, so wait can reuse one connection instead of reopening the
+// store every poll.
+func TestRefreshStatusStoreSeesDurableWrites(t *testing.T) {
+	ctx := context.Background()
+	indexPath := t.TempDir() + "/index.gob"
+
+	reader := store.NewGOBStore(indexPath)
+	if err := reader.Load(ctx); err != nil {
+		t.Fatalf("initial load: %v", err)
+	}
+	if doc, err := reader.GetDocument(ctx, "file.go"); err != nil || doc != nil {
+		t.Fatalf("expected no document before write, got doc=%+v err=%v", doc, err)
+	}
+
+	// A separate writer persists a document to the same path.
+	writer := store.NewGOBStore(indexPath)
+	modTime := time.Date(2026, 7, 14, 12, 0, 0, 0, time.UTC)
+	if err := writer.SaveDocument(ctx, store.Document{Path: "file.go", ModTime: modTime}); err != nil {
+		t.Fatalf("SaveDocument: %v", err)
+	}
+	if err := writer.Persist(ctx); err != nil {
+		t.Fatalf("Persist: %v", err)
+	}
+
+	// Refreshing the existing reader (no new instance) must pick up the write.
+	if err := refreshStatusStore(ctx, reader); err != nil {
+		t.Fatalf("refreshStatusStore: %v", err)
+	}
+	doc, err := reader.GetDocument(ctx, "file.go")
+	if err != nil {
+		t.Fatalf("GetDocument after refresh: %v", err)
+	}
+	if doc == nil || !doc.ModTime.Equal(modTime) {
+		t.Fatalf("refresh did not surface durable write: doc=%+v", doc)
 	}
 }

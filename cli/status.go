@@ -630,27 +630,38 @@ func printStatusReport(report watchstatus.Report) error {
 }
 
 // runStatusWithWait polls until wait conditions hold, then prints the final report.
+// The store is opened once and refreshed each poll, so server-backed backends
+// (postgres, qdrant) are not reconnected on every interval.
 func runStatusWithWait(ctx context.Context, projectRoot string, cfg *config.Config, req statusWaitRequest) error {
-	return runStatusWaitLoop(ctx, req, func(ctx context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
-		st, err := openStatusStore(ctx, projectRoot, cfg)
-		if err != nil {
-			return watchstatus.Report{}, nil, nil, err
-		}
-		cleanup := func() { _ = st.Close() }
+	st, err := openStatusStore(ctx, projectRoot, cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
 
+	return runStatusWaitLoop(ctx, req, func(ctx context.Context) (watchstatus.Report, store.VectorStore, error) {
+		if err := refreshStatusStore(ctx, st); err != nil {
+			return watchstatus.Report{}, nil, fmt.Errorf("failed to refresh index: %w", err)
+		}
 		indexStats, err := st.GetStats(ctx)
 		if err != nil {
-			cleanup()
-			return watchstatus.Report{}, nil, nil, fmt.Errorf("failed to get stats: %w", err)
+			return watchstatus.Report{}, nil, fmt.Errorf("failed to get stats: %w", err)
 		}
 		watchStatus := resolveWatcherRuntimeStatus(projectRoot)
 		report, err := buildStatusReport(ctx, projectRoot, cfg, st, indexStats, watchStatus)
 		if err != nil {
-			cleanup()
-			return watchstatus.Report{}, nil, nil, err
+			return watchstatus.Report{}, nil, err
 		}
-		return report, st, cleanup, nil
+		return report, st, nil
 	}, realWaitClock(), printStatusReport)
+}
+
+// refreshStatusStore re-reads the store so the watcher's durable writes become
+// visible each poll. For GOB this reloads the index file; postgres and qdrant
+// query live and implement Load as a no-op, so reusing one connection across
+// polls avoids reconnecting on every interval.
+func refreshStatusStore(ctx context.Context, st store.VectorStore) error {
+	return st.Load(ctx)
 }
 
 func formatBytes(b int64) string {

@@ -301,11 +301,12 @@ func realWaitClock() waitPollClock {
 }
 
 // runStatusWaitLoop polls buildReport until conditions hold, a failure appears, or timeout.
-// buildReport must open a fresh store view each call so GOB durability is visible.
+// buildReport must refresh its store view each call so GOB durability is visible; the
+// caller owns the store lifecycle and closes it once when the loop returns.
 func runStatusWaitLoop(
 	ctx context.Context,
 	req statusWaitRequest,
-	buildReport func(context.Context) (watchstatus.Report, store.VectorStore, func(), error),
+	buildReport func(context.Context) (watchstatus.Report, store.VectorStore, error),
 	clock waitPollClock,
 	onReport func(watchstatus.Report) error,
 ) error {
@@ -321,11 +322,8 @@ func runStatusWaitLoop(
 	baselineSet := false
 
 	for {
-		report, st, cleanup, err := buildReport(ctx)
+		report, st, err := buildReport(ctx)
 		if err != nil {
-			if cleanup != nil {
-				cleanup()
-			}
 			return err
 		}
 
@@ -338,16 +336,10 @@ func runStatusWaitLoop(
 			if onReport != nil {
 				_ = onReport(report)
 			}
-			if cleanup != nil {
-				cleanup()
-			}
 			return &errStatusWaitIndexing{Failure: *failure}
 		}
 
 		ok, err := evaluateWaitConditions(ctx, req, report, st)
-		if cleanup != nil {
-			cleanup()
-		}
 		if err != nil {
 			return err
 		}
