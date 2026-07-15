@@ -2,6 +2,7 @@ package watchstatus
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,5 +96,16 @@ func TestNewRecorderPreservesDurableAndHistoricalFields(t *testing.T) {
 	}
 	if got.Configuration.Hash != "new" {
 		t.Fatalf("config hash = %q, want new", got.Configuration.Hash)
+	}
+}
+
+func TestShortErrorFlattensAndTruncates(t *testing.T) {
+	message := "first line\n" + strings.Repeat("x", 300)
+	got := ShortError(errors.New(message))
+	if len(got) != 240 {
+		t.Fatalf("short error length = %d, want 240", len(got))
+	}
+	if strings.Contains(got, "\n") {
+		t.Fatalf("short error contains newline: %q", got)
 	}
 }

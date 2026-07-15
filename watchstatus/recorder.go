@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -135,13 +136,25 @@ func (r *Recorder) RecordFailure(file, stage string, err error) error {
 		failure := &Failure{
 			Stage: stage,
 			Time:  now,
-			Error: err.Error(),
+			Error: ShortError(err),
 		}
 		if file != "" {
 			failure.File = stringPointer(file)
 		}
 		snapshot.LastFailure = failure
 	})
+}
+
+func ShortError(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := strings.Join(strings.Fields(err.Error()), " ")
+	const maxLength = 240
+	if len(text) <= maxLength {
+		return text
+	}
+	return text[:maxLength-3] + "..."
 }
 
 func (r *Recorder) SetRetries(retries int) error {

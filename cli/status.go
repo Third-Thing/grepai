@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -16,9 +18,11 @@ import (
 	"github.com/yoanbernabeu/grepai/git"
 	"github.com/yoanbernabeu/grepai/stats"
 	"github.com/yoanbernabeu/grepai/store"
+	"github.com/yoanbernabeu/grepai/watchstatus"
 )
 
 var statusNoUI bool
+var statusJSON bool
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
@@ -47,6 +51,7 @@ type model struct {
 	cfg             *config.Config
 	state           viewState
 	stats           *store.IndexStats
+	report          *watchstatus.Report
 	files           []store.FileStats
 	chunks          []store.Chunk
 	selectedFile    int
@@ -66,6 +71,7 @@ type model struct {
 
 func init() {
 	statusCmd.Flags().BoolVar(&statusNoUI, "no-ui", false, "Print plain text summary instead of interactive UI")
+	statusCmd.Flags().BoolVar(&statusJSON, "json", false, "Print stable machine-readable JSON")
 }
 
 // Styles
@@ -204,6 +210,12 @@ func (m model) viewStats() string {
 	sb.WriteString(titleStyle.Render("grepai index status"))
 	sb.WriteString("\n\n")
 
+	sb.WriteString(normalStyle.Render("Project root:     "))
+	sb.WriteString(fmt.Sprintf("%s\n", m.report.Project.Root))
+
+	sb.WriteString(normalStyle.Render("Index path:       "))
+	sb.WriteString(fmt.Sprintf("%s\n", m.report.Project.IndexPath))
+
 	sb.WriteString(normalStyle.Render("Files indexed:    "))
 	sb.WriteString(fmt.Sprintf("%d\n", m.stats.TotalFiles))
 
@@ -213,15 +225,23 @@ func (m model) viewStats() string {
 	sb.WriteString(normalStyle.Render("Index size:       "))
 	sb.WriteString(fmt.Sprintf("%s\n", formatBytes(m.stats.IndexSize)))
 
-	sb.WriteString(normalStyle.Render("Last updated:     "))
-	if m.stats.LastUpdated.IsZero() {
-		sb.WriteString("Never\n")
-	} else {
-		sb.WriteString(fmt.Sprintf("%s\n", m.stats.LastUpdated.Format("2006-01-02 15:04:05")))
-	}
+	sb.WriteString(normalStyle.Render("Newest source:    "))
+	sb.WriteString(formatStatusTime(m.report.Index.NewestIndexedSourceAt) + "\n")
+
+	sb.WriteString(normalStyle.Render("Index saved at:   "))
+	sb.WriteString(formatStatusTime(m.report.Index.SavedAt) + "\n")
+
+	sb.WriteString(normalStyle.Render("Index generation: "))
+	sb.WriteString(fmt.Sprintf("%d\n", m.report.Index.Generation))
 
 	sb.WriteString(normalStyle.Render("Provider:         "))
 	sb.WriteString(fmt.Sprintf("%s (%s)\n", m.cfg.Embedder.Provider, m.cfg.Embedder.Model))
+	sb.WriteString(normalStyle.Render("Chunking:         "))
+	sb.WriteString(fmt.Sprintf("%d (overlap %d)\n", m.cfg.Chunking.Size, m.cfg.Chunking.Overlap))
+	sb.WriteString(normalStyle.Render("Hybrid search:    "))
+	sb.WriteString(fmt.Sprintf("%t\n", m.cfg.Search.Hybrid.Enabled))
+	sb.WriteString(normalStyle.Render("Config hash:      "))
+	sb.WriteString(fmt.Sprintf("%s\n", m.report.Configuration.Current.Hash))
 
 	sb.WriteString(normalStyle.Render("Watcher status:   "))
 	if m.watchRunning {
@@ -229,6 +249,18 @@ func (m model) viewStats() string {
 	} else {
 		sb.WriteString("not running\n")
 	}
+	sb.WriteString(normalStyle.Render("Watcher state:    "))
+	if m.report.Watcher.State == nil {
+		sb.WriteString("Unavailable\n")
+	} else {
+		sb.WriteString(string(*m.report.Watcher.State) + "\n")
+	}
+	sb.WriteString(normalStyle.Render("Pending work:     "))
+	sb.WriteString(formatWork(m.report.Work) + "\n")
+	sb.WriteString(normalStyle.Render("Last event:       "))
+	sb.WriteString(formatStatusTime(m.report.LastEventAt) + "\n")
+	sb.WriteString(normalStyle.Render("Last failure:     "))
+	sb.WriteString(formatFailure(m.report.LastFailure) + "\n")
 	sb.WriteString(normalStyle.Render("Watcher logs:     "))
 	if m.watchLogFile == "" {
 		sb.WriteString("N/A\n")
@@ -496,10 +528,19 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	watchStatus := resolveWatcherRuntimeStatus(projectRoot)
-	useUI := shouldUseStatusUI(isInteractiveTerminal(), statusNoUI)
+	report, err := buildStatusReport(ctx, projectRoot, cfg, st, indexStats, watchStatus)
+	if err != nil {
+		return err
+	}
+	useUI := shouldUseStatusUI(isInteractiveTerminal(), statusNoUI || statusJSON)
 
 	if !useUI {
-		fmt.Print(renderStatusSummary(cfg, indexStats, watchStatus))
+		if statusJSON {
+			encoder := json.NewEncoder(os.Stdout)
+			encoder.SetIndent("", "  ")
+			return encoder.Encode(report)
+		}
+		fmt.Print(renderStatusSummary(report))
 		return nil
 	}
 
@@ -514,6 +555,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		cfg:            cfg,
 		state:          viewStats,
 		stats:          indexStats,
+		report:         &report,
 		files:          files,
 		watchRunning:   watchStatus.running,
 		watchPID:       watchStatus.pid,
@@ -554,13 +596,16 @@ func truncatePath(path string, maxLen int) string {
 }
 
 type watcherRuntimeStatus struct {
-	running    bool
-	pid        int
-	mode       daemon.WatchMode
-	err        error
-	logDir     string
-	logFile    string
-	worktreeID string
+	running     bool
+	pid         int
+	mode        daemon.WatchMode
+	projectRoot string
+	instanceID  string
+	startedAt   time.Time
+	err         error
+	logDir      string
+	logFile     string
+	worktreeID  string
 }
 
 func resolveWatcherRuntimeStatus(projectRoot string) watcherRuntimeStatus {
@@ -602,6 +647,9 @@ func resolveWatcherRuntimeStatus(projectRoot string) watcherRuntimeStatus {
 			status.err = watchErr
 			status.pid = watchStatus.PID
 			status.mode = watchStatus.Mode
+			status.projectRoot = watchStatus.ProjectRoot
+			status.instanceID = watchStatus.InstanceID
+			status.startedAt = watchStatus.StartedAt
 			status.running = watchStatus.Running
 			status.logFile = logFile
 		} else {
@@ -609,6 +657,9 @@ func resolveWatcherRuntimeStatus(projectRoot string) watcherRuntimeStatus {
 			status.err = watchErr
 			status.pid = watchStatus.PID
 			status.mode = watchStatus.Mode
+			status.projectRoot = watchStatus.ProjectRoot
+			status.instanceID = watchStatus.InstanceID
+			status.startedAt = watchStatus.StartedAt
 			status.running = watchStatus.Running
 			status.logFile = filepath.Join(logDir, "grepai-watch.log")
 		}
@@ -641,30 +692,147 @@ func resolveWatcherCandidateLogDirs(projectRoot string) ([]string, error) {
 	return logDirs, nil
 }
 
-func renderStatusSummary(cfg *config.Config, stats *store.IndexStats, watch watcherRuntimeStatus) string {
+func buildStatusReport(ctx context.Context, projectRoot string, cfg *config.Config, st store.VectorStore, stats *store.IndexStats, watch watcherRuntimeStatus) (watchstatus.Report, error) {
+	identity, err := watchstatus.Identity(cfg)
+	if err != nil {
+		return watchstatus.Report{}, fmt.Errorf("failed to identify current configuration: %w", err)
+	}
+	project := watchstatus.Project{
+		Root:         canonicalPath(projectRoot),
+		IndexPath:    config.GetIndexPath(projectRoot),
+		StoreBackend: cfg.Store.Backend,
+	}
+	if cfg.Store.Backend != "gob" {
+		project.IndexPath = cfg.Store.Backend + ":" + project.Root
+	}
+
+	report := watchstatus.Report{
+		SchemaVersion: watchstatus.SchemaVersion,
+		Project:       project,
+		Statistics: watchstatus.Statistics{
+			TotalFiles:  stats.TotalFiles,
+			TotalChunks: stats.TotalChunks,
+			IndexSize:   stats.IndexSize,
+		},
+		Watcher: watchstatus.RuntimeWatcher{
+			Running:         watch.running,
+			StatusAvailable: watch.err == nil,
+			PID:             watch.pid,
+			Mode:            string(watch.mode),
+			InstanceID:      watch.instanceID,
+			ProjectRoot:     watch.projectRoot,
+			LogFile:         watch.logFile,
+		},
+		Configuration: watchstatus.ConfigurationReport{
+			Current: identity,
+		},
+	}
+	if !watch.startedAt.IsZero() {
+		startedAt := watch.startedAt.UTC()
+		report.Watcher.StartedAt = &startedAt
+	}
+	if watch.err != nil {
+		errText := watch.err.Error()
+		report.Watcher.Error = &errText
+	}
+
+	snapshot, snapshotErr := watchstatus.Load(watchstatus.Path(projectRoot))
+	hasSnapshot := snapshotErr == nil
+	if snapshotErr != nil && !os.IsNotExist(snapshotErr) {
+		report.Watcher.StatusAvailable = false
+		errText := snapshotErr.Error()
+		report.Watcher.Error = &errText
+	}
+	if hasSnapshot {
+		report.Work = snapshot.Work
+		report.Index = snapshot.Index
+		report.LastEventAt = snapshot.LastEventAt
+		report.LastFailure = snapshot.LastFailure
+		updatedAt := snapshot.UpdatedAt.UTC()
+		report.StatusUpdatedAt = &updatedAt
+		watcherIdentity := snapshot.Configuration
+		report.Configuration.Watcher = &watcherIdentity
+		matchesWatcher := identity.Hash == snapshot.Configuration.Hash
+		report.Configuration.CurrentMatchesWatcher = &matchesWatcher
+		state := snapshot.Watcher.State
+		if state.Valid() {
+			report.Watcher.State = &state
+		}
+		if report.Watcher.PID == 0 {
+			report.Watcher.PID = snapshot.Watcher.PID
+		}
+		if report.Watcher.Mode == "" {
+			report.Watcher.Mode = snapshot.Watcher.Mode
+		}
+		if report.Watcher.InstanceID == "" {
+			report.Watcher.InstanceID = snapshot.Watcher.InstanceID
+		}
+		if report.Watcher.StartedAt == nil {
+			report.Watcher.StartedAt = snapshot.Watcher.StartedAt
+		}
+		if report.Watcher.ProjectRoot == "" {
+			report.Watcher.ProjectRoot = snapshot.Project.Root
+		}
+		report.Watcher.IndexPath = snapshot.Project.IndexPath
+	}
+
+	if metadataStore, ok := st.(store.IndexMetadataStore); ok {
+		metadata, metadataErr := metadataStore.GetIndexMetadata(ctx)
+		if metadataErr != nil {
+			return watchstatus.Report{}, fmt.Errorf("failed to read index metadata: %w", metadataErr)
+		}
+		report.Index.Generation = metadata.Generation
+		report.Index.SavedAt = statusTimePointer(metadata.SavedAt)
+		report.Index.NewestIndexedSourceAt = statusTimePointer(metadata.NewestIndexedSourceAt)
+		report.Index.ConfigHash = metadata.ConfigHash
+	}
+	if report.Index.NewestIndexedSourceAt == nil {
+		report.Index.NewestIndexedSourceAt = statusTimePointer(newestIndexedSourceTime(ctx, st))
+	}
+	report.Configuration.IndexHash = report.Index.ConfigHash
+	if report.Index.ConfigHash != "" {
+		matchesIndex := identity.Hash == report.Index.ConfigHash
+		report.Configuration.CurrentMatchesIndex = &matchesIndex
+	}
+	if report.Watcher.ProjectRoot != "" {
+		matches := canonicalPath(report.Watcher.ProjectRoot) == project.Root
+		report.Watcher.RootMatches = &matches
+	}
+	if report.Watcher.IndexPath != "" {
+		matches := filepath.Clean(report.Watcher.IndexPath) == filepath.Clean(project.IndexPath)
+		report.Watcher.IndexMatches = &matches
+	}
+	return report, nil
+}
+
+func renderStatusSummary(report watchstatus.Report) string {
 	var sb strings.Builder
 	sb.WriteString("grepai index status\n")
-	sb.WriteString(fmt.Sprintf("Files indexed: %d\n", stats.TotalFiles))
-	sb.WriteString(fmt.Sprintf("Total chunks: %d\n", stats.TotalChunks))
-	sb.WriteString(fmt.Sprintf("Index size: %s\n", formatBytes(stats.IndexSize)))
-	if stats.LastUpdated.IsZero() {
-		sb.WriteString("Last updated: Never\n")
-	} else {
-		sb.WriteString(fmt.Sprintf("Last updated: %s\n", stats.LastUpdated.Format("2006-01-02 15:04:05")))
-	}
-	sb.WriteString(fmt.Sprintf("Provider: %s (%s)\n", cfg.Embedder.Provider, cfg.Embedder.Model))
-	if watch.err != nil {
-		sb.WriteString(fmt.Sprintf("Watcher: status unavailable (%v)\n", watch.err))
-	} else if watch.running {
+	sb.WriteString(fmt.Sprintf("Project root: %s\n", report.Project.Root))
+	sb.WriteString(fmt.Sprintf("Index path: %s\n", report.Project.IndexPath))
+	sb.WriteString(fmt.Sprintf("Files indexed: %d\n", report.Statistics.TotalFiles))
+	sb.WriteString(fmt.Sprintf("Total chunks: %d\n", report.Statistics.TotalChunks))
+	sb.WriteString(fmt.Sprintf("Index size: %s\n", formatBytes(report.Statistics.IndexSize)))
+	sb.WriteString(fmt.Sprintf("Newest indexed source mtime: %s\n", formatStatusTime(report.Index.NewestIndexedSourceAt)))
+	sb.WriteString(fmt.Sprintf("Index saved at: %s\n", formatStatusTime(report.Index.SavedAt)))
+	sb.WriteString(fmt.Sprintf("Index generation: %d\n", report.Index.Generation))
+	sb.WriteString(fmt.Sprintf("Provider: %s (%s)\n", report.Configuration.Current.Provider, report.Configuration.Current.Model))
+	sb.WriteString(fmt.Sprintf("Chunking: %d (overlap %d)\n", report.Configuration.Current.ChunkSize, report.Configuration.Current.ChunkOverlap))
+	sb.WriteString(fmt.Sprintf("Hybrid search: %t\n", report.Configuration.Current.HybridEnabled))
+	sb.WriteString(fmt.Sprintf("Config hash: %s\n", report.Configuration.Current.Hash))
+	sb.WriteString(fmt.Sprintf("Configuration matches index: %s\n", formatOptionalBool(report.Configuration.CurrentMatchesIndex)))
+	if report.Watcher.Error != nil {
+		sb.WriteString(fmt.Sprintf("Watcher: status unavailable (%s)\n", *report.Watcher.Error))
+	} else if report.Watcher.Running {
 		details := ""
-		if watch.mode != daemon.WatchModeUnknown {
-			details = string(watch.mode)
+		if report.Watcher.Mode != "" {
+			details = report.Watcher.Mode
 		}
-		if watch.pid > 0 {
+		if report.Watcher.PID > 0 {
 			if details != "" {
-				details += fmt.Sprintf(", PID %d", watch.pid)
+				details += fmt.Sprintf(", PID %d", report.Watcher.PID)
 			} else {
-				details = fmt.Sprintf("PID %d", watch.pid)
+				details = fmt.Sprintf("PID %d", report.Watcher.PID)
 			}
 		}
 		if details != "" {
@@ -674,10 +842,64 @@ func renderStatusSummary(cfg *config.Config, stats *store.IndexStats, watch watc
 	} else {
 		sb.WriteString("Watcher: not running\n")
 	}
-	if watch.logFile != "" {
-		sb.WriteString(fmt.Sprintf("Watcher log: %s\n", watch.logFile))
+	if report.Watcher.State == nil {
+		sb.WriteString("Watcher state: Unavailable\n")
+	} else {
+		sb.WriteString(fmt.Sprintf("Watcher state: %s\n", *report.Watcher.State))
+	}
+	sb.WriteString(fmt.Sprintf("Pending work: %s\n", formatWork(report.Work)))
+	sb.WriteString(fmt.Sprintf("Last event: %s\n", formatStatusTime(report.LastEventAt)))
+	sb.WriteString(fmt.Sprintf("Last failure: %s\n", formatFailure(report.LastFailure)))
+	if report.Watcher.ProjectRoot != "" {
+		sb.WriteString(fmt.Sprintf("Watcher project root: %s (match: %s)\n", report.Watcher.ProjectRoot, formatOptionalBool(report.Watcher.RootMatches)))
+	}
+	if report.Watcher.IndexPath != "" {
+		sb.WriteString(fmt.Sprintf("Watcher index path: %s (match: %s)\n", report.Watcher.IndexPath, formatOptionalBool(report.Watcher.IndexMatches)))
+	}
+	if report.Watcher.LogFile != "" {
+		sb.WriteString(fmt.Sprintf("Watcher log: %s\n", report.Watcher.LogFile))
 	}
 	return sb.String()
+}
+
+func formatStatusTime(value *time.Time) string {
+	if value == nil || value.IsZero() {
+		return "Never"
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+func statusTimePointer(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	value = value.UTC()
+	return &value
+}
+
+func formatOptionalBool(value *bool) string {
+	if value == nil {
+		return "unknown"
+	}
+	if *value {
+		return "yes"
+	}
+	return "no"
+}
+
+func formatWork(work watchstatus.Work) string {
+	return fmt.Sprintf("queued=%d active=%d failed=%d retries=%d", work.Queued, work.Active, work.Failed, work.Retries)
+}
+
+func formatFailure(failure *watchstatus.Failure) string {
+	if failure == nil {
+		return "None"
+	}
+	file := ""
+	if failure.File != nil {
+		file = " file=" + *failure.File
+	}
+	return fmt.Sprintf("%s stage=%s%s error=%s", failure.Time.UTC().Format(time.RFC3339), failure.Stage, file, failure.Error)
 }
 
 func loadStatusFiles(

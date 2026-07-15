@@ -31,6 +31,12 @@ func TestWatchRegistrationUsesLockForLiveness(t *testing.T) {
 	if status.Mode != WatchModeForeground {
 		t.Fatalf("mode = %q, want %q", status.Mode, WatchModeForeground)
 	}
+	if status.ProjectRoot != "/project" {
+		t.Fatalf("project root = %q, want /project", status.ProjectRoot)
+	}
+	if status.InstanceID == "" || status.StartedAt.IsZero() {
+		t.Fatalf("runtime identity is incomplete: %+v", status)
+	}
 	metadata, err := readMetadata(metadataPath(pidPath))
 	if err != nil {
 		t.Fatalf("readMetadata() failed: %v", err)

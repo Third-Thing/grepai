@@ -28,9 +28,12 @@ type WatchMetadata struct {
 }
 
 type WatchStatus struct {
-	Running bool
-	PID     int
-	Mode    WatchMode
+	Running     bool
+	PID         int
+	Mode        WatchMode
+	ProjectRoot string
+	InstanceID  string
+	StartedAt   time.Time
 }
 
 // WatchRegistration owns the lifetime lock and runtime records for a watcher.
@@ -227,6 +230,9 @@ func getWatcherStatus(pidPath string) (WatchStatus, error) {
 		}
 		if metadata, metaErr := readMetadata(metadataPath(pidPath)); metaErr == nil {
 			status.Mode = metadata.Mode
+			status.ProjectRoot = metadata.ProjectRoot
+			status.InstanceID = metadata.InstanceID
+			status.StartedAt = metadata.StartedAt
 		}
 		return status, nil
 	}

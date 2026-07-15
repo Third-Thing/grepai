@@ -79,6 +79,49 @@ type ConfigIdentity struct {
 	Hash          string `json:"hash"`
 }
 
+type Report struct {
+	SchemaVersion   int                 `json:"schema_version"`
+	Project         Project             `json:"project"`
+	Statistics      Statistics          `json:"statistics"`
+	Watcher         RuntimeWatcher      `json:"watcher"`
+	Work            Work                `json:"work"`
+	Index           Index               `json:"index"`
+	Configuration   ConfigurationReport `json:"configuration"`
+	LastEventAt     *time.Time          `json:"last_event_at"`
+	LastFailure     *Failure            `json:"last_failure"`
+	StatusUpdatedAt *time.Time          `json:"status_updated_at"`
+}
+
+type Statistics struct {
+	TotalFiles  int   `json:"total_files"`
+	TotalChunks int   `json:"total_chunks"`
+	IndexSize   int64 `json:"index_size"`
+}
+
+type RuntimeWatcher struct {
+	Running         bool       `json:"running"`
+	StatusAvailable bool       `json:"status_available"`
+	PID             int        `json:"pid"`
+	Mode            string     `json:"mode"`
+	State           *State     `json:"state"`
+	InstanceID      string     `json:"instance_id"`
+	StartedAt       *time.Time `json:"started_at"`
+	ProjectRoot     string     `json:"project_root"`
+	IndexPath       string     `json:"index_path"`
+	RootMatches     *bool      `json:"root_matches"`
+	IndexMatches    *bool      `json:"index_matches"`
+	LogFile         string     `json:"log_file"`
+	Error           *string    `json:"error"`
+}
+
+type ConfigurationReport struct {
+	Current               ConfigIdentity  `json:"current"`
+	Watcher               *ConfigIdentity `json:"watcher"`
+	IndexHash             string          `json:"index_hash"`
+	CurrentMatchesWatcher *bool           `json:"current_matches_watcher"`
+	CurrentMatchesIndex   *bool           `json:"current_matches_index"`
+}
+
 func NewSnapshot(project Project, identity ConfigIdentity) Snapshot {
 	return Snapshot{
 		SchemaVersion: SchemaVersion,

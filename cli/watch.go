@@ -591,7 +591,7 @@ func recordWatchSessionFailure(projectRoot string, err error) {
 		snapshot.LastFailure = &watchstatus.Failure{
 			Stage: "session",
 			Time:  time.Now().UTC(),
-			Error: err.Error(),
+			Error: watchstatus.ShortError(err),
 		}
 	})
 }
