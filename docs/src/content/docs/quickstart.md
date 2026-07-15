@@ -69,11 +69,19 @@ For plain script-friendly status output:
 grepai status --no-ui
 ```
 
+For a stable machine-readable report:
+
+```bash
+grepai status --json
+```
+
 This shows:
 - Number of indexed files
 - Number of chunks
-- Storage backend status
-- Last update time
+- Watcher state and pending work
+- Last filesystem event and failure
+- Durable index save time and generation
+- Project, index, and effective configuration identity
 
 ## Example Output
 

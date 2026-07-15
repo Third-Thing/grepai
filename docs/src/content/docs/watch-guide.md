@@ -382,6 +382,45 @@ Workspace watcher logs follow the same OS-specific directories as single-project
 
 See [Workspace Management](/grepai/workspace/) for full workspace setup and configuration.
 
+### Index and Watcher Status
+
+Use `grepai status --no-ui` for a plain report or `grepai status --json`
+for a stable machine-readable report. The interactive status view uses the
+same data.
+
+The report separates timestamps that describe different events:
+
+- **Newest indexed source mtime** is the newest modification time stored for
+  an indexed source document. It can move backward when the newest document
+  is removed.
+- **Index saved at** is set only after a durable GOB snapshot succeeds. Remote
+  stores set it after successful mutations because they persist immediately.
+- **Index generation** advances with each changed durable snapshot. Clean
+  status reads and idle persistence checks do not advance it.
+- **Last event** records when the watcher accepted a supported, non-ignored
+  filesystem event, before debounce processing.
+
+Watcher state is one of `scanning`, `indexing`, `saving`, or `steady`.
+Pending work reports queued events, active file operations, recorded failures,
+and the current session retry attempt. The last failure includes its file when
+available, processing stage, time, and a shortened error.
+
+The project and watcher paths make worktree mismatches visible. Configuration
+output includes the effective model, dimensions, chunk size, overlap, hybrid
+setting, and a hash of index-shaping settings. The report separately checks the
+current configuration against the running watcher and the saved index.
+
+`grepai status --json` uses schema version `1`. Fields with unavailable values,
+including timestamps and match results, are emitted as `null` rather than being
+omitted. Consumers should select fields by name and reject unsupported schema
+versions.
+
+Indexes written before snapshot metadata was introduced report generation `0`
+and an unknown save time. Their newest source mtime is derived from stored
+document data. The next changed GOB save writes generation `1` and the current
+configuration hash. PostgreSQL and Qdrant keep generation metadata in the local
+project status file because their index mutations are already durable.
+
 ### Commands Reference
 
 - [`grepai watch`](/grepai/commands/grepai_watch/) - Full CLI reference
