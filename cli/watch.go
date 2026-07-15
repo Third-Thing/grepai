@@ -531,6 +531,105 @@ func initializeStore(ctx context.Context, cfg *config.Config, projectRoot string
 	}
 }
 
+func newProjectStatusRecorder(ctx context.Context, projectRoot string, cfg *config.Config, st store.VectorStore) (*watchstatus.Recorder, error) {
+	identity, err := watchstatus.Identity(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to identify watcher configuration: %w", err)
+	}
+	indexPath := config.GetIndexPath(projectRoot)
+	if cfg.Store.Backend != "gob" {
+		indexPath = cfg.Store.Backend + ":" + projectRoot
+	}
+	mode := string(daemon.WatchModeForeground)
+	if os.Getenv("GREPAI_BACKGROUND") == "1" {
+		mode = string(daemon.WatchModeBackground)
+	}
+	recorder, err := watchstatus.NewRecorder(projectRoot, watchstatus.Project{
+		Root:         canonicalPath(projectRoot),
+		IndexPath:    indexPath,
+		StoreBackend: cfg.Store.Backend,
+	}, identity)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize watcher status: %w", err)
+	}
+	if err := recorder.Update(func(snapshot *watchstatus.Snapshot) {
+		snapshot.Watcher.Mode = mode
+	}); err != nil {
+		return nil, fmt.Errorf("failed to record watcher mode: %w", err)
+	}
+	if metadataStore, ok := st.(store.IndexMetadataStore); ok {
+		metadata, metadataErr := metadataStore.GetIndexMetadata(ctx)
+		if metadataErr != nil {
+			return nil, fmt.Errorf("failed to read index metadata: %w", metadataErr)
+		}
+		if err := recorder.SetIndexMetadata(metadata); err != nil {
+			return nil, fmt.Errorf("failed to record index metadata: %w", err)
+		}
+	}
+	return recorder, nil
+}
+
+func updateWatchStatus(err error) {
+	if err != nil {
+		log.Printf("Warning: failed to update watcher status: %v", err)
+	}
+}
+
+func modifyProjectStatus(projectRoot string, update func(*watchstatus.Snapshot)) {
+	err := watchstatus.Modify(watchstatus.Path(projectRoot), update)
+	if err != nil && !os.IsNotExist(err) {
+		updateWatchStatus(err)
+	}
+}
+
+func recordWatchSessionFailure(projectRoot string, err error) {
+	if err == nil {
+		return
+	}
+	modifyProjectStatus(projectRoot, func(snapshot *watchstatus.Snapshot) {
+		snapshot.Work.Failed++
+		snapshot.LastFailure = &watchstatus.Failure{
+			Stage: "session",
+			Time:  time.Now().UTC(),
+			Error: err.Error(),
+		}
+	})
+}
+
+func newestIndexedSourceTime(ctx context.Context, st store.VectorStore) time.Time {
+	files, err := st.ListFilesWithStats(ctx)
+	if err != nil {
+		return time.Time{}
+	}
+	var newest time.Time
+	for _, file := range files {
+		if file.ModTime.After(newest) {
+			newest = file.ModTime
+		}
+	}
+	return newest
+}
+
+func persistIndexWithStatus(ctx context.Context, st store.VectorStore, recorder *watchstatus.Recorder) error {
+	updateWatchStatus(recorder.SetState(watchstatus.StateSaving))
+	err := st.Persist(ctx)
+	if err != nil {
+		updateWatchStatus(recorder.RecordFailure("", "persist", err))
+		updateWatchStatus(recorder.SetState(watchstatus.StateSteady))
+		return err
+	}
+	if metadataStore, ok := st.(store.IndexMetadataStore); ok {
+		metadata, metadataErr := metadataStore.GetIndexMetadata(ctx)
+		if metadataErr != nil {
+			updateWatchStatus(recorder.RecordFailure("", "metadata", metadataErr))
+		} else {
+			updateWatchStatus(recorder.SetIndexMetadata(metadata))
+		}
+	}
+	updateWatchStatus(recorder.SetState(watchstatus.StateSteady))
+	return nil
+}
+
 const configWriteThrottle = 30 * time.Second
 const rpgDerivedFailureThreshold = 3
 
@@ -1019,6 +1118,10 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 		return err
 	}
 	defer st.Close()
+	statusRecorder, err := newProjectStatusRecorder(ctx, projectRoot, cfg, st)
+	if err != nil {
+		return err
+	}
 
 	// Initialize ignore matcher
 	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, cfg.Ignore, cfg.ExternalGitignore)
@@ -1091,7 +1194,22 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
 	// Run initial scan and build symbol index.
 	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
-	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, onIndexEvent, processorRegistry)
+	statusIndexEvent := func(event indexer.IndexProgressEvent) {
+		switch event.Kind {
+		case indexer.ProgressFileSelected, indexer.ProgressEmbedding:
+			updateWatchStatus(statusRecorder.SetState(watchstatus.StateIndexing))
+		case indexer.ProgressFileFailed:
+			failureErr := event.Err
+			if failureErr == nil {
+				failureErr = errors.New(event.Reason)
+			}
+			updateWatchStatus(statusRecorder.RecordFailure(event.Path, "index", failureErr))
+		}
+		if onIndexEvent != nil {
+			onIndexEvent(event)
+		}
+	}
+	stats, err := runInitialScan(ctx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, statusIndexEvent, processorRegistry)
 	if err != nil {
 		return err
 	}
@@ -1114,7 +1232,10 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 
 	emitInitialStatsSnapshot(ctx, st, symbolStore, projectRoot, onStats)
 
-	if err := st.Persist(ctx); err != nil {
+	if cfg.Store.Backend != "gob" && (stats.FilesIndexed > 0 || stats.FilesRemoved > 0) {
+		updateWatchStatus(statusRecorder.AdvanceIndex(newestIndexedSourceTime(ctx, st)))
+	}
+	if err := persistIndexWithStatus(ctx, st, statusRecorder); err != nil {
 		log.Printf("Warning: failed to persist index: %v", err)
 	}
 	if rpgStore != nil {
@@ -1133,13 +1254,17 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 	if err := w.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start watcher for %s: %w", projectRoot, err)
 	}
+	w.SetObserver(func(stats watcher.QueueStats) {
+		updateWatchStatus(statusRecorder.ObserveQueue(stats.LastEventAt, stats.Queued, stats.Dropped))
+	})
+	updateWatchStatus(statusRecorder.SetState(watchstatus.StateSteady))
 
 	if onReady != nil {
 		onReady()
 	}
 
 	// Run watch loop (responds to ctx.Done() for graceful shutdown)
-	return runProjectWatchLoop(ctx, st, symbolStore, w, idx, scanner, extractor, rpgEncoder, rpgStore, tracedLanguages, projectRoot, cfg, onEvent, onActivity, onStats, processorRegistry)
+	return runProjectWatchLoop(ctx, st, symbolStore, w, idx, scanner, extractor, rpgEncoder, rpgStore, tracedLanguages, projectRoot, cfg, statusRecorder, onEvent, onActivity, onStats, processorRegistry)
 }
 
 func emitInitialStatsSnapshot(ctx context.Context, vectorStore store.VectorStore, symbolStore trace.SymbolStore, projectRoot string, onStats watchStatsObserver) {
@@ -1177,7 +1302,7 @@ func emitInitialStatsSnapshot(ctx context.Context, vectorStore store.VectorStore
 	}
 }
 
-func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore *trace.GOBSymbolStore, w *watcher.Watcher, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, rpgEncoder *rpg.RPGEncoder, rpgStore rpg.RPGStore, tracedLanguages []string, projectRoot string, cfg *config.Config, onEvent watchEventObserver, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) error {
+func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore *trace.GOBSymbolStore, w *watcher.Watcher, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, rpgEncoder *rpg.RPGEncoder, rpgStore rpg.RPGStore, tracedLanguages []string, projectRoot string, cfg *config.Config, statusRecorder *watchstatus.Recorder, onEvent watchEventObserver, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) error {
 	persistTicker := time.NewTicker(30 * time.Second)
 	defer persistTicker.Stop()
 
@@ -1191,7 +1316,7 @@ func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore 
 	for {
 		select {
 		case <-ctx.Done():
-			if err := st.Persist(ctx); err != nil {
+			if err := persistIndexWithStatus(ctx, st, statusRecorder); err != nil {
 				log.Printf("Warning: failed to persist index on shutdown for %s: %v", projectRoot, err)
 			}
 			if err := symbolStore.Persist(ctx); err != nil {
@@ -1205,7 +1330,7 @@ func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore 
 			return nil
 
 		case <-persistTicker.C:
-			if err := st.Persist(ctx); err != nil {
+			if err := persistIndexWithStatus(ctx, st, statusRecorder); err != nil {
 				log.Printf("Warning: failed to persist index for %s: %v", projectRoot, err)
 			}
 			if err := symbolStore.Persist(ctx); err != nil {
@@ -1218,10 +1343,19 @@ func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore 
 			}
 
 		case event := <-w.Events():
+			queueStats := w.QueueStats()
+			updateWatchStatus(statusRecorder.ObserveQueue(queueStats.LastEventAt, queueStats.Queued, queueStats.Dropped))
+			updateWatchStatus(statusRecorder.BeginWork())
 			if onEvent != nil {
 				onEvent(projectRoot, event)
 			}
-			handleFileEvent(ctx, idx, scanner, extractor, symbolStore, rpgEncoder, st, tracedLanguages, projectRoot, cfg, &lastConfigWrite, rpgManager, event, onActivity, onStats, processors...)
+			outcome := handleFileEvent(ctx, idx, scanner, extractor, symbolStore, rpgEncoder, st, tracedLanguages, projectRoot, cfg, &lastConfigWrite, rpgManager, event, onActivity, onStats, processors...)
+			if outcome.err != nil {
+				updateWatchStatus(statusRecorder.RecordFailure(event.Path, outcome.stage, outcome.err))
+			} else if cfg.Store.Backend != "gob" && outcome.changed {
+				updateWatchStatus(statusRecorder.AdvanceIndex(newestIndexedSourceTime(ctx, st)))
+			}
+			updateWatchStatus(statusRecorder.FinishWork())
 		}
 	}
 }
@@ -1615,6 +1749,9 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 			delay = 0
 		}
 		scheduledRetry[projectRoot] = attempt
+		modifyProjectStatus(projectRoot, func(snapshot *watchstatus.Snapshot) {
+			snapshot.Work.Retries = attempt
+		})
 		emitLifecycle(projectRoot, "retrying", fmt.Sprintf("attempt=%d wait=%s", attempt, delay))
 
 		go func(project string, retryAttempt int, waitFor time.Duration) {
@@ -1713,6 +1850,9 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 			handle.ready = true
 			retryAttempts[readyMsg.projectRoot] = 0
 			delete(scheduledRetry, readyMsg.projectRoot)
+			modifyProjectStatus(readyMsg.projectRoot, func(snapshot *watchstatus.Snapshot) {
+				snapshot.Work.Retries = 0
+			})
 			emitLifecycle(readyMsg.projectRoot, "running", "steady")
 			if handle.initial {
 				markInitialReady(readyMsg.projectRoot)
@@ -1757,12 +1897,14 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 			}
 
 			if result.projectRoot == mainRoot {
+				recordWatchSessionFailure(result.projectRoot, result.err)
 				emitLifecycle(result.projectRoot, "error", result.err.Error())
 				supervisorCancel()
 				shutdownSessions("main session failed")
 				return result.err
 			}
 
+			recordWatchSessionFailure(result.projectRoot, result.err)
 			emitLifecycle(result.projectRoot, "error", result.err.Error())
 			scheduleRetry(result.projectRoot)
 		case retrySignal := <-retrySignalCh:
@@ -2086,7 +2228,14 @@ func extractSymbolsWithFramework(ctx context.Context, extractor trace.SymbolExtr
 	return symbols, refs, nil
 }
 
-func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, vectorStore store.VectorStore, enabledLanguages []string, projectRoot string, cfg *config.Config, lastConfigWrite *time.Time, rpgManager *rpgRealtimeManager, event watcher.FileEvent, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) {
+type watchEventOutcome struct {
+	changed bool
+	stage   string
+	err     error
+}
+
+func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, vectorStore store.VectorStore, enabledLanguages []string, projectRoot string, cfg *config.Config, lastConfigWrite *time.Time, rpgManager *rpgRealtimeManager, event watcher.FileEvent, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) watchEventOutcome {
+	outcome := watchEventOutcome{}
 	if onActivity != nil {
 		op := "processing"
 		if event.Type == watcher.EventDelete {
@@ -2119,27 +2268,28 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		fileInfo, err := scanner.ScanFile(event.Path)
 		if err != nil {
 			log.Printf("Failed to scan %s: %v", event.Path, err)
-			return
+			return watchEventOutcome{stage: "scan", err: err}
 		}
 		if fileInfo == nil {
-			return // File was skipped (binary, too large, etc.)
+			return outcome // File was skipped (binary, too large, etc.)
 		}
 
 		needsReindex, err := idx.NeedsReindex(ctx, fileInfo.Path, fileInfo.Hash)
 		if err != nil {
 			log.Printf("Failed to check reindex status for %s: %v", event.Path, err)
-			return
+			return watchEventOutcome{stage: "reindex-check", err: err}
 		}
 		if !needsReindex {
 			log.Printf("Skipped unchanged %s", event.Path)
-			return
+			return outcome
 		}
 
 		chunks, err := idx.IndexFile(ctx, *fileInfo)
 		if err != nil {
 			log.Printf("Failed to index %s: %v", event.Path, err)
-			return
+			return watchEventOutcome{stage: "index", err: err}
 		}
+		outcome.changed = true
 		log.Printf("Indexed %s (%d chunks)", event.Path, chunks)
 
 		// Report stats (files/chunks)
@@ -2170,8 +2320,12 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			symbols, refs, err := extractSymbolsWithFramework(ctx, extractor, fileInfo.Path, fileInfo.Content, processors...)
 			if err != nil {
 				log.Printf("Failed to extract symbols from %s: %v", event.Path, err)
+				outcome.stage = "symbols"
+				outcome.err = err
 			} else if err := symbolStore.SaveFileWithContentHash(ctx, fileInfo.Path, fileInfo.Hash, symbols, refs); err != nil {
 				log.Printf("Failed to save symbols for %s: %v", event.Path, err)
+				outcome.stage = "symbols"
+				outcome.err = err
 			} else {
 				log.Printf("Extracted %d symbols from %s", len(symbols), event.Path)
 
@@ -2216,11 +2370,14 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		start := time.Now()
 		if err := idx.RemoveFile(ctx, event.Path); err != nil {
 			log.Printf("Failed to remove %s from index: %v", event.Path, err)
-			return
+			return watchEventOutcome{stage: "remove", err: err}
 		}
+		outcome.changed = true
 		// Also remove from symbol index
 		if err := symbolStore.DeleteFile(ctx, event.Path); err != nil {
 			log.Printf("Failed to remove symbols for %s: %v", event.Path, err)
+			outcome.stage = "symbols"
+			outcome.err = err
 		}
 
 		if onStats != nil {
@@ -2247,6 +2404,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		}
 		log.Printf("Removed %s from index", event.Path)
 	}
+	return outcome
 }
 
 // isTracedLanguage checks if a file extension is in the enabled languages list.

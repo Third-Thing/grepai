@@ -27,6 +27,12 @@ type FileEvent struct {
 	Path string
 }
 
+type QueueStats struct {
+	LastEventAt time.Time
+	Queued      int
+	Dropped     int
+}
+
 type Watcher struct {
 	root       string
 	watcher    *fsnotify.Watcher
@@ -39,6 +45,9 @@ type Watcher struct {
 	pending   map[string]FileEvent
 	pendingMu sync.Mutex
 	timer     *time.Timer
+	lastEvent time.Time
+	dropped   int
+	observer  func(QueueStats)
 }
 
 func NewWatcher(root string, ignore *indexer.IgnoreMatcher, debounceMs int) (*Watcher, error) {
@@ -72,6 +81,22 @@ func (w *Watcher) Start(ctx context.Context) error {
 
 func (w *Watcher) Events() <-chan FileEvent {
 	return w.events
+}
+
+func (w *Watcher) SetObserver(observer func(QueueStats)) {
+	w.pendingMu.Lock()
+	w.observer = observer
+	stats := w.queueStatsLocked()
+	w.pendingMu.Unlock()
+	if observer != nil {
+		observer(stats)
+	}
+}
+
+func (w *Watcher) QueueStats() QueueStats {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	return w.queueStatsLocked()
 }
 
 func (w *Watcher) Close() error {
@@ -188,19 +213,25 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 
 func (w *Watcher) debounceEvent(event FileEvent) {
 	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
 
 	// Keep the latest event for each path. Git discard and other atomic
 	// replacements often emit Remove then Create for the same path; keeping
 	// the earlier delete would drop the recreate and falsely remove the file
 	// from the index.
 	w.pending[event.Path] = event
+	w.lastEvent = time.Now().UTC()
 
 	// Reset timer
 	if w.timer != nil {
 		w.timer.Stop()
 	}
 	w.timer = time.AfterFunc(time.Duration(w.debounceMs)*time.Millisecond, w.flush)
+	stats := w.queueStatsLocked()
+	observer := w.observer
+	w.pendingMu.Unlock()
+	if observer != nil {
+		observer(stats)
+	}
 }
 
 // resolveEvent checks the filesystem for delete/rename events so brief
@@ -236,7 +267,29 @@ func (w *Watcher) flush() {
 		case w.events <- event:
 		default:
 			log.Printf("Event channel full, dropping event for %s", event.Path)
+			w.pendingMu.Lock()
+			w.dropped++
+			w.pendingMu.Unlock()
 		}
+	}
+	w.publishQueueStats()
+}
+
+func (w *Watcher) publishQueueStats() {
+	w.pendingMu.Lock()
+	stats := w.queueStatsLocked()
+	observer := w.observer
+	w.pendingMu.Unlock()
+	if observer != nil {
+		observer(stats)
+	}
+}
+
+func (w *Watcher) queueStatsLocked() QueueStats {
+	return QueueStats{
+		LastEventAt: w.lastEvent,
+		Queued:      len(w.pending) + len(w.events),
+		Dropped:     w.dropped,
 	}
 }
 

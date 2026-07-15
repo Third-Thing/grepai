@@ -59,6 +59,7 @@ type Index struct {
 	Generation            uint64     `json:"generation"`
 	SavedAt               *time.Time `json:"saved_at"`
 	NewestIndexedSourceAt *time.Time `json:"newest_indexed_source_mtime"`
+	ConfigHash            string     `json:"config_hash"`
 }
 
 type Failure struct {

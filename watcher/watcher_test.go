@@ -162,3 +162,46 @@ func TestGitDiscardStyleUnlinkCreate(t *testing.T) {
 		t.Fatalf("unexpected path %q", events[0].Path)
 	}
 }
+
+func TestWatcherReportsAcceptedEventAndQueueDepth(t *testing.T) {
+	root := t.TempDir()
+	w := newTestWatcher(t, root, 5000)
+
+	var observed QueueStats
+	w.SetObserver(func(stats QueueStats) {
+		observed = stats
+	})
+	w.debounceEvent(FileEvent{Type: EventModify, Path: "file.go"})
+
+	if observed.LastEventAt.IsZero() {
+		t.Fatal("accepted event time was not reported")
+	}
+	if observed.Queued != 1 {
+		t.Fatalf("queued = %d, want 1", observed.Queued)
+	}
+
+	w.flushNow()
+	if observed.Queued != 1 {
+		t.Fatalf("queued after flush = %d, want buffered event", observed.Queued)
+	}
+	<-w.Events()
+	stats := w.QueueStats()
+	if stats.Queued != 0 {
+		t.Fatalf("queued after delivery = %d, want 0", stats.Queued)
+	}
+}
+
+func TestWatcherCountsDroppedEvents(t *testing.T) {
+	root := t.TempDir()
+	w := newTestWatcher(t, root, 5000)
+	for i := 0; i < cap(w.events); i++ {
+		w.events <- FileEvent{Type: EventModify, Path: "full.go"}
+	}
+
+	w.debounceEvent(FileEvent{Type: EventModify, Path: "dropped.go"})
+	w.flushNow()
+	stats := w.QueueStats()
+	if stats.Dropped != 1 {
+		t.Fatalf("dropped = %d, want 1", stats.Dropped)
+	}
+}
