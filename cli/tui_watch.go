@@ -1163,6 +1163,13 @@ func runWatchUIWorker(ctx context.Context, p *tea.Program) (err error) {
 
 	restoreLogs := captureWatchUILogs(p, resolveLogSource)
 	defer restoreLogs()
+	// Tee logs into the status-reported file after the TUI forwarder is installed
+	// so Indexed/remove lines remain durable even when the UI owns the terminal.
+	restoreSessionLog, sessionErr := installForegroundWatchSessionLog(false, true)
+	if sessionErr != nil {
+		return fmt.Errorf("failed to open watcher log file: %w", sessionErr)
+	}
+	defer restoreSessionLog()
 
 	rpgState := "disabled"
 	if cfg.RPG.Enabled {

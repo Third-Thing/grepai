@@ -1899,6 +1899,18 @@ func runWatchForeground() error {
 		restoreLogs = captureWatchPlainLogs()
 		defer restoreLogs()
 	}
+	// Tee package logs into the status-reported log file. Background children
+	// already have stdout/stderr redirected there by the spawn helper.
+	// Install after plain-log capture so the sink wraps the progress forwarder.
+	if !isBackgroundChild {
+		// stampFile: plain --no-ui strips/rewrites progress around log lines;
+		// default flags still produce unprefixed content for some paths.
+		restoreSessionLog, sessionErr := installForegroundWatchSessionLog(false, true)
+		if sessionErr != nil {
+			return fmt.Errorf("failed to open watcher log file: %w", sessionErr)
+		}
+		defer restoreSessionLog()
+	}
 
 	// Initialize shared embedder (reused across all worktrees)
 	emb, err := initializeEmbedder(ctx, cfg)
@@ -2635,6 +2647,13 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 	if isBackgroundChild {
 		log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 		log.SetPrefix(fmt.Sprintf("[grepai-workspace-%s] ", ws.Name))
+	} else {
+		// Workspace foreground watch still reports a log file via status; keep it live.
+		restoreWSLog, sessionErr := installWorkspaceWatchSessionLog(logDir, ws.Name)
+		if sessionErr != nil {
+			return fmt.Errorf("failed to open workspace watcher log file: %w", sessionErr)
+		}
+		defer restoreWSLog()
 	}
 
 	if !isBackgroundChild {
