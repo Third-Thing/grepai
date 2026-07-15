@@ -6,11 +6,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/daemon"
 	"github.com/yoanbernabeu/grepai/git"
+	"github.com/yoanbernabeu/grepai/watchstatus"
 )
 
 // watchLogSink tees package log output to the status-reported log file while
@@ -73,6 +76,75 @@ func resolveWatchSessionLogTarget() (logDir, worktreeID string, err error) {
 	return logDir, worktreeID, nil
 }
 
+// watchSessionInfo identifies a watcher process for the session start banner.
+type watchSessionInfo struct {
+	PID        int
+	Mode       string
+	Root       string
+	Version    string
+	ConfigHash string
+	IndexPath  string
+	Workspace  string
+}
+
+// watchIndexPathForConfig returns the index path used by status reporting.
+func watchIndexPathForConfig(projectRoot string, cfg *config.Config) string {
+	if cfg != nil && cfg.Store.Backend != "" && cfg.Store.Backend != "gob" {
+		return cfg.Store.Backend + ":" + projectRoot
+	}
+	return config.GetIndexPath(projectRoot)
+}
+
+// buildWatchSessionInfo builds session identity for the start banner.
+func buildWatchSessionInfo(projectRoot string, cfg *config.Config, mode, workspace string) watchSessionInfo {
+	info := watchSessionInfo{
+		PID:       os.Getpid(),
+		Mode:      mode,
+		Root:      projectRoot,
+		Version:   GetVersion(),
+		IndexPath: watchIndexPathForConfig(projectRoot, cfg),
+		Workspace: workspace,
+	}
+	if cfg != nil {
+		if identity, err := watchstatus.Identity(cfg); err == nil {
+			info.ConfigHash = identity.Hash
+		}
+	}
+	return info
+}
+
+// formatWatchSessionStartNote formats key=value fields for the session banner.
+func formatWatchSessionStartNote(info watchSessionInfo) string {
+	parts := []string{
+		fmt.Sprintf("pid=%d", info.PID),
+	}
+	if info.Mode != "" {
+		parts = append(parts, "mode="+info.Mode)
+	}
+	if info.Workspace != "" {
+		parts = append(parts, "workspace="+info.Workspace)
+	}
+	if info.Root != "" {
+		parts = append(parts, "root="+info.Root)
+	}
+	if info.Version != "" {
+		parts = append(parts, "version="+info.Version)
+	}
+	if info.ConfigHash != "" {
+		parts = append(parts, "config_hash="+info.ConfigHash)
+	}
+	if info.IndexPath != "" {
+		parts = append(parts, "index="+info.IndexPath)
+	}
+	return strings.Join(parts, " ")
+}
+
+// logWatchSessionStarted writes the session start banner via package log.
+// Used by background children whose stdout is already the log file.
+func logWatchSessionStarted(info watchSessionInfo) {
+	log.Printf("Watcher session started: %s", formatWatchSessionStartNote(info))
+}
+
 // installWatchSessionLogFile opens logPath and tees package log output into it.
 // Call after any captureWatch*Logs setup so the sink wraps the final primary
 // writer (TUI forwarder, plain progress forwarder, or stdout).
@@ -99,9 +171,13 @@ func installWatchSessionLogFile(logPath string, stampFile bool, startNote string
 
 	ts := time.Now().Format("2006/01/02 15:04:05.000000")
 	if startNote == "" {
-		startNote = fmt.Sprintf("pid=%d mode=foreground", os.Getpid())
+		startNote = formatWatchSessionStartNote(watchSessionInfo{
+			PID:     os.Getpid(),
+			Mode:    "foreground",
+			Version: GetVersion(),
+		})
 	}
-	_, _ = fmt.Fprintf(file, "[grepai-watch] %s Watcher session started (%s)\n", ts, startNote)
+	_, _ = fmt.Fprintf(file, "[grepai-watch] %s Watcher session started: %s\n", ts, startNote)
 
 	var once sync.Once
 	restore = func() {
@@ -118,15 +194,15 @@ func installWatchSessionLogFile(logPath string, stampFile bool, startNote string
 }
 
 // installWatchSessionLog opens the project/worktree status log and tees output.
-func installWatchSessionLog(logDir, worktreeID string, stampFile bool) (restore func(), logPath string, err error) {
+func installWatchSessionLog(logDir, worktreeID string, stampFile bool, info watchSessionInfo) (restore func(), logPath string, err error) {
 	logPath = watchLogFilePath(logDir, worktreeID)
-	restore, err = installWatchSessionLogFile(logPath, stampFile, fmt.Sprintf("pid=%d mode=foreground", os.Getpid()))
+	restore, err = installWatchSessionLogFile(logPath, stampFile, formatWatchSessionStartNote(info))
 	return restore, logPath, err
 }
 
 // installForegroundWatchSessionLog resolves the status log target and installs
 // a session log tee. No-op for background children (stdout is already the file).
-func installForegroundWatchSessionLog(isBackgroundChild, stampFile bool) (restore func(), err error) {
+func installForegroundWatchSessionLog(isBackgroundChild, stampFile bool, info watchSessionInfo) (restore func(), err error) {
 	if isBackgroundChild {
 		return func() {}, nil
 	}
@@ -134,16 +210,12 @@ func installForegroundWatchSessionLog(isBackgroundChild, stampFile bool) (restor
 	if err != nil {
 		return nil, err
 	}
-	restore, _, err = installWatchSessionLog(logDir, worktreeID, stampFile)
+	restore, _, err = installWatchSessionLog(logDir, worktreeID, stampFile, info)
 	return restore, err
 }
 
 // installWorkspaceWatchSessionLog tees logs to the workspace-specific log file.
-func installWorkspaceWatchSessionLog(logDir, workspaceName string) (restore func(), err error) {
-	logPath := daemon.GetWorkspaceLogFile(logDir, workspaceName)
-	return installWatchSessionLogFile(
-		logPath,
-		true,
-		fmt.Sprintf("pid=%d mode=foreground workspace=%s", os.Getpid(), workspaceName),
-	)
+func installWorkspaceWatchSessionLog(logDir string, info watchSessionInfo) (restore func(), err error) {
+	logPath := daemon.GetWorkspaceLogFile(logDir, info.Workspace)
+	return installWatchSessionLogFile(logPath, true, formatWatchSessionStartNote(info))
 }

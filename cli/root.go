@@ -27,6 +27,14 @@ func SetVersion(v string) {
 	version = v
 }
 
+// GetVersion returns the binary version set at startup (default "dev").
+func GetVersion() string {
+	if version == "" {
+		return "dev"
+	}
+	return version
+}
+
 func Execute() error {
 	return rootCmd.Execute()
 }

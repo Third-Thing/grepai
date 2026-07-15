@@ -2022,6 +2022,12 @@ func runWatchForeground() error {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
+	mode := string(daemon.WatchModeForeground)
+	if isBackgroundChild {
+		mode = string(daemon.WatchModeBackground)
+	}
+	sessionInfo := buildWatchSessionInfo(canonicalPath(projectRoot), cfg, mode, "")
+
 	if !isBackgroundChild {
 		fmt.Printf("Starting grepai watch in %s\n", projectRoot)
 		fmt.Printf("Provider: %s (%s)\n", cfg.Embedder.Provider, cfg.Embedder.Model)
@@ -2032,6 +2038,8 @@ func runWatchForeground() error {
 			fmt.Println("RPG: disabled")
 		}
 	} else {
+		// Background stdout/stderr already point at the status log file.
+		logWatchSessionStarted(sessionInfo)
 		log.Printf("Starting grepai watch in %s", projectRoot)
 		log.Printf("Provider: %s (%s)", cfg.Embedder.Provider, cfg.Embedder.Model)
 		log.Printf("Backend: %s", cfg.Store.Backend)
@@ -2053,7 +2061,7 @@ func runWatchForeground() error {
 	if !isBackgroundChild {
 		// stampFile: plain --no-ui strips/rewrites progress around log lines;
 		// default flags still produce unprefixed content for some paths.
-		restoreSessionLog, sessionErr := installForegroundWatchSessionLog(false, true)
+		restoreSessionLog, sessionErr := installForegroundWatchSessionLog(false, true, sessionInfo)
 		if sessionErr != nil {
 			return fmt.Errorf("failed to open watcher log file: %w", sessionErr)
 		}
@@ -2807,13 +2815,30 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 
 	isBackgroundChild := os.Getenv("GREPAI_BACKGROUND") == "1"
 
+	mode := string(daemon.WatchModeForeground)
+	if isBackgroundChild {
+		mode = string(daemon.WatchModeBackground)
+	}
+	// Workspace session identity uses the workspace name as root label and a
+	// synthetic config built from shared embedder/store settings for the hash.
+	wsCfg := &config.Config{
+		Embedder: ws.Embedder,
+		Store:    ws.Store,
+	}
+	sessionInfo := buildWatchSessionInfo(ws.Name, wsCfg, mode, ws.Name)
+	// Prefer a clearer index path for workspace-backed stores.
+	if ws.Store.Backend != "" && ws.Store.Backend != "gob" {
+		sessionInfo.IndexPath = ws.Store.Backend + ":workspace:" + ws.Name
+	}
+
 	// Background mode also configures daemon logging and readiness markers.
 	if isBackgroundChild {
 		log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 		log.SetPrefix(fmt.Sprintf("[grepai-workspace-%s] ", ws.Name))
+		logWatchSessionStarted(sessionInfo)
 	} else {
 		// Workspace foreground watch still reports a log file via status; keep it live.
-		restoreWSLog, sessionErr := installWorkspaceWatchSessionLog(logDir, ws.Name)
+		restoreWSLog, sessionErr := installWorkspaceWatchSessionLog(logDir, sessionInfo)
 		if sessionErr != nil {
 			return fmt.Errorf("failed to open workspace watcher log file: %w", sessionErr)
 		}

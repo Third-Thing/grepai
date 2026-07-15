@@ -16,6 +16,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/yoanbernabeu/grepai/config"
+	"github.com/yoanbernabeu/grepai/daemon"
 	"github.com/yoanbernabeu/grepai/indexer"
 	"github.com/yoanbernabeu/grepai/watcher"
 )
@@ -1165,7 +1166,8 @@ func runWatchUIWorker(ctx context.Context, p *tea.Program) (err error) {
 	defer restoreLogs()
 	// Tee logs into the status-reported file after the TUI forwarder is installed
 	// so Indexed/remove lines remain durable even when the UI owns the terminal.
-	restoreSessionLog, sessionErr := installForegroundWatchSessionLog(false, true)
+	sessionInfo := buildWatchSessionInfo(canonicalPath(projectRoot), cfg, string(daemon.WatchModeForeground), "")
+	restoreSessionLog, sessionErr := installForegroundWatchSessionLog(false, true, sessionInfo)
 	if sessionErr != nil {
 		return fmt.Errorf("failed to open watcher log file: %w", sessionErr)
 	}
