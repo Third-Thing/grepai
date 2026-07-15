@@ -2,12 +2,60 @@ package watchstatus
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/yoanbernabeu/grepai/store"
 )
+
+func TestUpdateSkipsWriteWhenUnchanged(t *testing.T) {
+	root := t.TempDir()
+	recorder, err := NewRecorder(root, Project{
+		Root:         root,
+		IndexPath:    root + "/.grepai/index.gob",
+		StoreBackend: "gob",
+	}, ConfigIdentity{Hash: "config"})
+	if err != nil {
+		t.Fatalf("NewRecorder failed: %v", err)
+	}
+
+	// Move to a known state, then request the same state repeatedly.
+	if err := recorder.SetState(StateIndexing); err != nil {
+		t.Fatalf("SetState failed: %v", err)
+	}
+	info, err := os.Stat(Path(root))
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	before := recorder.Snapshot().UpdatedAt
+
+	for i := 0; i < 5; i++ {
+		if err := recorder.SetState(StateIndexing); err != nil {
+			t.Fatalf("SetState failed: %v", err)
+		}
+	}
+
+	if got := recorder.Snapshot().UpdatedAt; !got.Equal(before) {
+		t.Fatalf("UpdatedAt advanced on no-op update: %v != %v", got, before)
+	}
+	after, err := os.Stat(Path(root))
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if !after.ModTime().Equal(info.ModTime()) {
+		t.Fatalf("status file was rewritten on no-op update")
+	}
+
+	// A real change still writes.
+	if err := recorder.SetState(StateSteady); err != nil {
+		t.Fatalf("SetState failed: %v", err)
+	}
+	if got := recorder.Snapshot().UpdatedAt; !got.After(before) {
+		t.Fatalf("UpdatedAt did not advance on real change: %v", got)
+	}
+}
 
 func TestRecorderPersistsUpdates(t *testing.T) {
 	root := t.TempDir()
@@ -48,7 +96,7 @@ func TestRecorderPersistsUpdates(t *testing.T) {
 	if got.Watcher.State != StateSteady {
 		t.Fatalf("state = %q, want steady", got.Watcher.State)
 	}
-	if got.Work.Queued != 1 || got.Work.Active != 0 || got.Work.Failed != 1 {
+	if got.Work.Queued != 2 || got.Work.Active != 0 || got.Work.Failed != 1 {
 		t.Fatalf("work = %+v", got.Work)
 	}
 	if got.LastEventAt == nil || !got.LastEventAt.Equal(eventTime) {

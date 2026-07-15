@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -80,7 +81,16 @@ func Modify(path string, update func(*Snapshot)) error {
 func (r *Recorder) Update(update func(*Snapshot)) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// The update closure never touches UpdatedAt, so comparing the snapshot
+	// before and after it runs tells us whether anything meaningful changed.
+	// Skipping unchanged writes avoids rewriting status.json on every no-op
+	// SetState during a large initial scan. Fields are reassigned rather than
+	// mutated in place, so a shallow copy is a safe basis for the comparison.
+	before := r.snapshot
 	update(&r.snapshot)
+	if reflect.DeepEqual(before, r.snapshot) {
+		return nil
+	}
 	r.snapshot.UpdatedAt = time.Now().UTC()
 	return r.write(r.snapshot)
 }
@@ -111,10 +121,11 @@ func (r *Recorder) ObserveQueue(lastEvent time.Time, queued, dropped int) error 
 }
 
 func (r *Recorder) BeginWork() error {
+	// Queued is owned by ObserveQueue, which sets it to the watcher's absolute
+	// backlog (already excluding the event now being processed). Decrementing it
+	// here too would under-report the remaining queue by one, so BeginWork only
+	// tracks the active count and state.
 	return r.Update(func(snapshot *Snapshot) {
-		if snapshot.Work.Queued > 0 {
-			snapshot.Work.Queued--
-		}
 		snapshot.Work.Active++
 		snapshot.Watcher.State = StateIndexing
 	})
