@@ -27,6 +27,7 @@ import (
 	"github.com/yoanbernabeu/grepai/store"
 	"github.com/yoanbernabeu/grepai/trace"
 	"github.com/yoanbernabeu/grepai/watcher"
+	"github.com/yoanbernabeu/grepai/watchstatus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -511,6 +512,11 @@ func initializeStore(ctx context.Context, cfg *config.Config, projectRoot string
 		if err := gobStore.Load(ctx); err != nil {
 			return nil, fmt.Errorf("failed to load index: %w", err)
 		}
+		identity, err := watchstatus.Identity(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("failed to identify index configuration: %w", err)
+		}
+		gobStore.SetConfigHash(identity.Hash)
 		return gobStore, nil
 	case "postgres":
 		return store.NewPostgresStore(ctx, cfg.Store.Postgres.DSN, projectRoot, cfg.Embedder.GetDimensions())

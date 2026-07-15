@@ -16,17 +16,20 @@ import (
 )
 
 type GOBStore struct {
-	indexPath string
-	lockPath  string
-	chunks    map[string]Chunk    // id -> chunk
-	documents map[string]Document // path -> document
-	dirty     bool
-	mu        sync.RWMutex
+	indexPath  string
+	lockPath   string
+	chunks     map[string]Chunk    // id -> chunk
+	documents  map[string]Document // path -> document
+	metadata   IndexMetadata
+	configHash string
+	dirty      bool
+	mu         sync.RWMutex
 }
 
 type gobData struct {
 	Chunks    map[string]Chunk
 	Documents map[string]Document
+	Metadata  *IndexMetadata
 }
 
 func NewGOBStore(indexPath string) *GOBStore {
@@ -185,6 +188,12 @@ func (s *GOBStore) loadUnlocked() error {
 
 	s.chunks = data.Chunks
 	s.documents = data.Documents
+	if data.Metadata != nil {
+		s.metadata = *data.Metadata
+	} else {
+		s.metadata = IndexMetadata{}
+	}
+	s.configHash = s.metadata.ConfigHash
 
 	if s.chunks == nil {
 		s.chunks = make(map[string]Chunk)
@@ -233,15 +242,31 @@ func (s *GOBStore) Persist(ctx context.Context) error {
 }
 
 func (s *GOBStore) persistAndMarkCleanUnlocked() error {
-	if err := s.persistUnlocked(); err != nil {
+	metadata := s.nextMetadataUnlocked()
+	if err := s.persistUnlocked(metadata); err != nil {
 		return err
 	}
+	s.metadata = metadata
 	s.dirty = false
 	return nil
 }
 
+func (s *GOBStore) nextMetadataUnlocked() IndexMetadata {
+	metadata := s.metadata
+	metadata.Generation++
+	metadata.SavedAt = time.Now().UTC()
+	metadata.ConfigHash = s.configHash
+	metadata.NewestIndexedSourceAt = time.Time{}
+	for _, document := range s.documents {
+		if document.ModTime.After(metadata.NewestIndexedSourceAt) {
+			metadata.NewestIndexedSourceAt = document.ModTime
+		}
+	}
+	return metadata
+}
+
 // persistUnlocked performs the actual persist without any locking.
-func (s *GOBStore) persistUnlocked() error {
+func (s *GOBStore) persistUnlocked(metadata IndexMetadata) error {
 	dir := filepath.Dir(s.indexPath)
 	file, err := os.CreateTemp(dir, "."+filepath.Base(s.indexPath)+".tmp-*")
 	if err != nil {
@@ -263,6 +288,7 @@ func (s *GOBStore) persistUnlocked() error {
 	data := gobData{
 		Chunks:    s.chunks,
 		Documents: s.documents,
+		Metadata:  &metadata,
 	}
 
 	encoder := gob.NewEncoder(file)
@@ -305,6 +331,18 @@ func (s *GOBStore) Close() error {
 		return nil
 	}
 	return s.Persist(context.Background())
+}
+
+func (s *GOBStore) GetIndexMetadata(ctx context.Context) (IndexMetadata, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.metadata, nil
+}
+
+func (s *GOBStore) SetConfigHash(hash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.configHash = hash
 }
 
 func (s *GOBStore) Stats() (numDocs int, numChunks int) {

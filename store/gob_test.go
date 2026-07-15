@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/gob"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -245,6 +246,109 @@ func TestGOBStore_FailedPersistPreservesExistingIndex(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Fatal("failed Persist changed the existing index")
+	}
+}
+
+func TestGOBStore_IndexMetadataSurvivesRestart(t *testing.T) {
+	indexPath := filepath.Join(t.TempDir(), "index.gob")
+	ctx := context.Background()
+	newest := time.Date(2026, time.July, 14, 10, 30, 0, 0, time.UTC)
+
+	store := NewGOBStore(indexPath)
+	store.SetConfigHash("config-one")
+	if err := store.SaveDocument(ctx, Document{
+		Path:    "file.go",
+		Hash:    "hash",
+		ModTime: newest,
+	}); err != nil {
+		t.Fatalf("SaveDocument failed: %v", err)
+	}
+	if err := store.Persist(ctx); err != nil {
+		t.Fatalf("Persist failed: %v", err)
+	}
+
+	first, err := store.GetIndexMetadata(ctx)
+	if err != nil {
+		t.Fatalf("GetIndexMetadata failed: %v", err)
+	}
+	if first.Generation != 1 {
+		t.Fatalf("generation = %d, want 1", first.Generation)
+	}
+	if first.SavedAt.IsZero() {
+		t.Fatal("save time was not recorded")
+	}
+	if !first.NewestIndexedSourceAt.Equal(newest) {
+		t.Fatalf("newest source mtime = %s, want %s", first.NewestIndexedSourceAt, newest)
+	}
+	if first.ConfigHash != "config-one" {
+		t.Fatalf("config hash = %q, want config-one", first.ConfigHash)
+	}
+
+	if err := store.Persist(ctx); err != nil {
+		t.Fatalf("clean Persist failed: %v", err)
+	}
+	clean, _ := store.GetIndexMetadata(ctx)
+	if clean.Generation != first.Generation {
+		t.Fatalf("clean Persist advanced generation to %d", clean.Generation)
+	}
+
+	reloaded := NewGOBStore(indexPath)
+	if err := reloaded.Load(ctx); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	got, err := reloaded.GetIndexMetadata(ctx)
+	if err != nil {
+		t.Fatalf("GetIndexMetadata failed: %v", err)
+	}
+	if got != first {
+		t.Fatalf("metadata changed after restart: got=%+v want=%+v", got, first)
+	}
+
+	if err := reloaded.SaveDocument(ctx, Document{Path: "other.go", ModTime: newest.Add(time.Hour)}); err != nil {
+		t.Fatalf("SaveDocument failed: %v", err)
+	}
+	if err := reloaded.Persist(ctx); err != nil {
+		t.Fatalf("second Persist failed: %v", err)
+	}
+	second, _ := reloaded.GetIndexMetadata(ctx)
+	if second.Generation != 2 {
+		t.Fatalf("generation after second save = %d, want 2", second.Generation)
+	}
+}
+
+func TestGOBStore_LoadsLegacyIndexWithoutMetadata(t *testing.T) {
+	indexPath := filepath.Join(t.TempDir(), "index.gob")
+	file, err := os.Create(indexPath)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	legacy := struct {
+		Chunks    map[string]Chunk
+		Documents map[string]Document
+	}{
+		Chunks: map[string]Chunk{},
+		Documents: map[string]Document{
+			"legacy.go": {Path: "legacy.go"},
+		},
+	}
+	if err := gob.NewEncoder(file).Encode(legacy); err != nil {
+		_ = file.Close()
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	store := NewGOBStore(indexPath)
+	if err := store.Load(context.Background()); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	metadata, err := store.GetIndexMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("GetIndexMetadata failed: %v", err)
+	}
+	if metadata.Generation != 0 || !metadata.SavedAt.IsZero() {
+		t.Fatalf("legacy metadata = %+v, want zero values", metadata)
 	}
 }
 

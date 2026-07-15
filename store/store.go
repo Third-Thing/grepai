@@ -45,6 +45,20 @@ type IndexStats struct {
 	LastUpdated time.Time `json:"last_updated"`
 }
 
+// IndexMetadata identifies the durable snapshot loaded by a store.
+type IndexMetadata struct {
+	Generation            uint64    `json:"generation"`
+	SavedAt               time.Time `json:"saved_at"`
+	NewestIndexedSourceAt time.Time `json:"newest_indexed_source_mtime"`
+	ConfigHash            string    `json:"config_hash"`
+}
+
+// IndexMetadataStore is implemented by stores that persist snapshot metadata.
+type IndexMetadataStore interface {
+	GetIndexMetadata(ctx context.Context) (IndexMetadata, error)
+	SetConfigHash(hash string)
+}
+
 // FileStats contains statistics for a single file
 type FileStats struct {
 	Path       string    `json:"path"`
