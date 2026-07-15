@@ -1343,6 +1343,7 @@ func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore 
 			}
 
 		case event := <-w.Events():
+			log.Printf("Queued %s", event.Path)
 			queueStats := w.QueueStats()
 			updateWatchStatus(statusRecorder.ObserveQueue(queueStats.LastEventAt, queueStats.Queued, queueStats.Dropped))
 			updateWatchStatus(statusRecorder.BeginWork())
@@ -2242,6 +2243,16 @@ type watchEventOutcome struct {
 	err     error
 }
 
+// formatIndexedFileLog builds the durable log line for a successfully indexed file.
+func formatIndexedFileLog(path string, modTimeUnix int64, hash string, chunks int) string {
+	return fmt.Sprintf("Indexed %s (mtime=%s hash=%s chunks=%d)",
+		path,
+		time.Unix(modTimeUnix, 0).UTC().Format(time.RFC3339),
+		hash,
+		chunks,
+	)
+}
+
 func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, vectorStore store.VectorStore, enabledLanguages []string, projectRoot string, cfg *config.Config, lastConfigWrite *time.Time, rpgManager *rpgRealtimeManager, event watcher.FileEvent, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) watchEventOutcome {
 	outcome := watchEventOutcome{}
 	if onActivity != nil {
@@ -2252,6 +2263,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		onActivity(op, event.Path)
 		defer onActivity("steady", "")
 	}
+	defer log.Printf("Watcher steady")
 
 	// Capture previous state for stats delta
 	var oldChunkCount int
@@ -2298,7 +2310,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			return watchEventOutcome{stage: "index", err: err}
 		}
 		outcome.changed = true
-		log.Printf("Indexed %s (%d chunks)", event.Path, chunks)
+		log.Print(formatIndexedFileLog(event.Path, fileInfo.ModTime, fileInfo.Hash, chunks))
 
 		// Report stats (files/chunks)
 		if onStats != nil {
@@ -2410,7 +2422,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 				)
 			}
 		}
-		log.Printf("Removed %s from index", event.Path)
+		log.Printf("Removed %s", event.Path)
 	}
 	return outcome
 }
@@ -3017,6 +3029,7 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 				log.Printf("Warning: received event for unknown runtime: %s", event.projectPath)
 				continue
 			}
+			log.Printf("Queued %s", event.event.Path)
 			handleFileEvent(
 				ctx,
 				runtime.idx,
