@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`grepai status --wait`**: Poll until the watcher is steady and/or a file is indexed after a given source mtime (`--steady`, `--indexed`, `--after`, `--timeout`, `--interval`). Fails clearly on timeout, indexing errors during the wait, or a stopped watcher while conditions remain unmet. Replaces fragile `sleep` / log scraping in benchmarks and CI.
 - **Index progress events**: Unified `IndexProgressEvent` stream for full-index runs (`IndexAllWithEvents`) with scan, selection, embedding, completed/failed, removed, and finished kinds. Watch plain output, TUI, workspace, and background logs all consume the same events. Selected files always receive a terminal outcome; embedding progress stays aggregate for cross-file batches.
 
 ### Fixed

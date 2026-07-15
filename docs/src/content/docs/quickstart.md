@@ -75,6 +75,18 @@ For a stable machine-readable report:
 grepai status --json
 ```
 
+To block until the watcher is idle (useful after `grepai watch --background`):
+
+```bash
+grepai status --wait --steady --timeout 5m
+```
+
+To wait until a file is indexed at or after a given source mtime:
+
+```bash
+grepai status --wait --indexed path/to/file.go --after 2026-07-14T12:00:00Z
+```
+
 This shows:
 - Number of indexed files
 - Number of chunks

@@ -330,13 +330,30 @@ grepai search "current feature implementation"
 
 #### CI/CD Integration
 
-For CI environments, run a one-time index:
+For CI environments, start the watcher and wait until the index is idle:
 
 ```bash
-grepai watch &
-sleep 60  # Wait for initial indexing
+grepai watch --background
+grepai status --wait --steady --timeout 10m
 grepai search "security vulnerabilities" --json --compact
 ```
+
+To wait until a specific file is reflected in the on-disk index after an edit:
+
+```bash
+# after = source mtime (RFC3339 or Unix seconds)
+grepai status --wait --indexed path/to/file.go --after 2026-07-14T12:00:00Z --timeout 2m
+```
+
+Combine both conditions when you need the queue drained and a particular file updated:
+
+```bash
+grepai status --wait --steady --indexed path/to/file.go --after 2026-07-14T12:00:00Z
+```
+
+`--wait` fails clearly on timeout, indexing errors observed during the wait, or when
+the watcher is not running while conditions remain unmet. Each poll reloads the
+index, so GOB durability is visible without scraping watcher logs.
 
 ### Workspace Mode
 
@@ -414,7 +431,9 @@ and index saved at) when probing whether a removal or edit is durable.
 
 Use `grepai status --no-ui` for a plain report or `grepai status --json`
 for a stable machine-readable report. The interactive status view uses the
-same data.
+same data. Scripts can also poll with `grepai status --wait` until the
+watcher is steady and/or a file is indexed after a given mtime (see
+[CI/CD Integration](#cicd-integration)).
 
 The report separates timestamps that describe different events:
 
