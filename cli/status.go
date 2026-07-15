@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbletea"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 	"github.com/yoanbernabeu/grepai/config"
@@ -23,6 +23,12 @@ import (
 
 var statusNoUI bool
 var statusJSON bool
+var statusWait bool
+var statusWaitSteady bool
+var statusWaitIndexed string
+var statusWaitAfter string
+var statusWaitTimeout time.Duration
+var statusWaitInterval time.Duration
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
@@ -33,7 +39,19 @@ Navigation:
   Enter    - Browse files / View chunks
   Esc      - Go back
   Up/Down  - Navigate
-  q        - Quit`,
+  q        - Quit
+
+Wait mode (scripting / benchmarks):
+  grepai status --wait --steady
+  grepai status --wait --indexed path/to/file.go --after 2026-07-14T12:00:00Z
+
+--wait polls until the requested conditions hold, then prints the same
+summary or JSON report as a normal status run. It fails on timeout,
+indexing errors observed during the wait, or when the watcher is not
+running while conditions remain unmet.
+
+--after accepts RFC3339 (or RFC3339Nano) timestamps or Unix seconds.
+File paths are resolved relative to the project root.`,
 	RunE: runStatus,
 }
 
@@ -72,6 +90,12 @@ type model struct {
 func init() {
 	statusCmd.Flags().BoolVar(&statusNoUI, "no-ui", false, "Print plain text summary instead of interactive UI")
 	statusCmd.Flags().BoolVar(&statusJSON, "json", false, "Print stable machine-readable JSON")
+	statusCmd.Flags().BoolVar(&statusWait, "wait", false, "Poll until wait conditions hold (implies non-interactive output)")
+	statusCmd.Flags().BoolVar(&statusWaitSteady, "steady", false, "With --wait: wait until watcher state is steady and work is idle")
+	statusCmd.Flags().StringVar(&statusWaitIndexed, "indexed", "", "With --wait: wait until this project-relative file is indexed")
+	statusCmd.Flags().StringVar(&statusWaitAfter, "after", "", "With --indexed: require stored source mtime >= this time (RFC3339 or Unix seconds)")
+	statusCmd.Flags().DurationVar(&statusWaitTimeout, "timeout", defaultStatusWaitTimeout, "With --wait: maximum time to wait")
+	statusCmd.Flags().DurationVar(&statusWaitInterval, "interval", defaultStatusWaitInterval, "With --wait: poll interval")
 }
 
 // Styles
@@ -468,6 +492,18 @@ func (m model) viewTokenSavingsView() string {
 func runStatus(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 
+	waitReq, err := validateStatusWaitFlags(
+		statusWait,
+		statusWaitSteady,
+		statusWaitIndexed,
+		statusWaitAfter,
+		statusWaitTimeout,
+		statusWaitInterval,
+	)
+	if err != nil {
+		return err
+	}
+
 	// Find project root
 	projectRoot, err := config.FindProjectRoot()
 	if err != nil {
@@ -480,34 +516,21 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
+	if waitReq.Timeout > 0 && (waitReq.Steady || waitReq.Indexed != "") {
+		if waitReq.Indexed != "" {
+			normalized, normErr := normalizeIndexedPath(projectRoot, waitReq.Indexed)
+			if normErr != nil {
+				return normErr
+			}
+			waitReq.Indexed = normalized
+		}
+		return runStatusWithWait(ctx, projectRoot, cfg, waitReq)
+	}
+
 	// Initialize store
-	var st store.VectorStore
-	switch cfg.Store.Backend {
-	case "gob":
-		indexPath := config.GetIndexPath(projectRoot)
-		gobStore := store.NewGOBStore(indexPath)
-		if err := gobStore.Load(ctx); err != nil {
-			return fmt.Errorf("failed to load index: %w", err)
-		}
-		st = gobStore
-	case "postgres":
-		var err error
-		st, err = store.NewPostgresStore(ctx, cfg.Store.Postgres.DSN, projectRoot, cfg.Embedder.GetDimensions())
-		if err != nil {
-			return fmt.Errorf("failed to connect to postgres: %w", err)
-		}
-	case "qdrant":
-		collectionName := cfg.Store.Qdrant.Collection
-		if collectionName == "" {
-			collectionName = store.SanitizeCollectionName(projectRoot)
-		}
-		var err error
-		st, err = store.NewQdrantStore(ctx, cfg.Store.Qdrant.Endpoint, cfg.Store.Qdrant.Port, cfg.Store.Qdrant.UseTLS, collectionName, cfg.Store.Qdrant.APIKey, cfg.Embedder.GetDimensions())
-		if err != nil {
-			return fmt.Errorf("failed to connect to qdrant: %w", err)
-		}
-	default:
-		return fmt.Errorf("unknown storage backend: %s", cfg.Store.Backend)
+	st, err := openStatusStore(ctx, projectRoot, cfg)
+	if err != nil {
+		return err
 	}
 	defer st.Close()
 
@@ -535,13 +558,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	useUI := shouldUseStatusUI(isInteractiveTerminal(), statusNoUI || statusJSON)
 
 	if !useUI {
-		if statusJSON {
-			encoder := json.NewEncoder(os.Stdout)
-			encoder.SetIndent("", "  ")
-			return encoder.Encode(report)
-		}
-		fmt.Print(renderStatusSummary(report))
-		return nil
+		return printStatusReport(report)
 	}
 
 	files, err := loadStatusFiles(ctx, useUI, st.ListFilesWithStats)
@@ -570,6 +587,70 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	_, err = p.Run()
 	return err
+}
+
+func openStatusStore(ctx context.Context, projectRoot string, cfg *config.Config) (store.VectorStore, error) {
+	switch cfg.Store.Backend {
+	case "gob":
+		indexPath := config.GetIndexPath(projectRoot)
+		gobStore := store.NewGOBStore(indexPath)
+		if err := gobStore.Load(ctx); err != nil {
+			return nil, fmt.Errorf("failed to load index: %w", err)
+		}
+		return gobStore, nil
+	case "postgres":
+		st, err := store.NewPostgresStore(ctx, cfg.Store.Postgres.DSN, projectRoot, cfg.Embedder.GetDimensions())
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to postgres: %w", err)
+		}
+		return st, nil
+	case "qdrant":
+		collectionName := cfg.Store.Qdrant.Collection
+		if collectionName == "" {
+			collectionName = store.SanitizeCollectionName(projectRoot)
+		}
+		st, err := store.NewQdrantStore(ctx, cfg.Store.Qdrant.Endpoint, cfg.Store.Qdrant.Port, cfg.Store.Qdrant.UseTLS, collectionName, cfg.Store.Qdrant.APIKey, cfg.Embedder.GetDimensions())
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to qdrant: %w", err)
+		}
+		return st, nil
+	default:
+		return nil, fmt.Errorf("unknown storage backend: %s", cfg.Store.Backend)
+	}
+}
+
+func printStatusReport(report watchstatus.Report) error {
+	if statusJSON {
+		encoder := json.NewEncoder(os.Stdout)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(report)
+	}
+	fmt.Print(renderStatusSummary(report))
+	return nil
+}
+
+// runStatusWithWait polls until wait conditions hold, then prints the final report.
+func runStatusWithWait(ctx context.Context, projectRoot string, cfg *config.Config, req statusWaitRequest) error {
+	return runStatusWaitLoop(ctx, req, func(ctx context.Context) (watchstatus.Report, store.VectorStore, func(), error) {
+		st, err := openStatusStore(ctx, projectRoot, cfg)
+		if err != nil {
+			return watchstatus.Report{}, nil, nil, err
+		}
+		cleanup := func() { _ = st.Close() }
+
+		indexStats, err := st.GetStats(ctx)
+		if err != nil {
+			cleanup()
+			return watchstatus.Report{}, nil, nil, fmt.Errorf("failed to get stats: %w", err)
+		}
+		watchStatus := resolveWatcherRuntimeStatus(projectRoot)
+		report, err := buildStatusReport(ctx, projectRoot, cfg, st, indexStats, watchStatus)
+		if err != nil {
+			cleanup()
+			return watchstatus.Report{}, nil, nil, err
+		}
+		return report, st, cleanup, nil
+	}, realWaitClock(), printStatusReport)
 }
 
 func formatBytes(b int64) string {
