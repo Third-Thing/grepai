@@ -382,6 +382,34 @@ Workspace watcher logs follow the same OS-specific directories as single-project
 
 See [Workspace Management](/grepai/workspace/) for full workspace setup and configuration.
 
+### Watcher session log lifecycle
+
+The watcher log file (see Log Locations above, or `Watcher logs` in
+`grepai status`) records a full lifecycle so you can tell in-memory updates
+apart from durable index saves:
+
+```text
+Watcher session started: pid=… mode=… root=… version=… config_hash=… index=…
+Queued path/to/file.go
+Indexed path/to/file.go (mtime=… hash=… chunks=N)
+Removed path/to/other.go
+Saved index generation 184
+Watcher steady
+```
+
+- **Session started** identifies the process, project root, binary version,
+  configuration hash, and index path for that session.
+- **Queued** is emitted when a debounced file event is taken for processing.
+- **Indexed** / **Removed** reflect in-memory index updates for the GOB
+  backend. They do not by themselves mean the snapshot is on disk.
+- **Saved index generation N** is emitted only when a durable snapshot is
+  written (or, for remote stores, when a mutation is recorded as durable).
+  Clean idle persist ticks do not advance the generation and do not log Saved.
+- **Watcher steady** closes each processed event.
+
+Use `Saved index generation` together with `grepai status` (index generation
+and index saved at) when probing whether a removal or edit is durable.
+
 ### Index and Watcher Status
 
 Use `grepai status --no-ui` for a plain report or `grepai status --json`

@@ -610,9 +610,48 @@ func newestIndexedSourceTime(ctx context.Context, st store.VectorStore) time.Tim
 	return newest
 }
 
+func logSavedIndexGeneration(generation uint64) {
+	log.Printf("Saved index generation %d", generation)
+}
+
+// advanceIndexWithStatus records an immediate durable mutation (non-gob stores)
+// and logs the advanced generation.
+func advanceIndexWithStatus(recorder *watchstatus.Recorder, newest time.Time) {
+	updateWatchStatus(recorder.AdvanceIndex(newest))
+	logSavedIndexGeneration(recorder.Snapshot().Index.Generation)
+}
+
+// persistVectorStoreWithGenerationLog persists the store and reports whether the
+// durable generation advanced (GOB dirty saves only).
+func persistVectorStoreWithGenerationLog(ctx context.Context, st store.VectorStore) (advanced bool, generation uint64, err error) {
+	var before uint64
+	var haveBefore bool
+	if metadataStore, ok := st.(store.IndexMetadataStore); ok {
+		if metadata, metaErr := metadataStore.GetIndexMetadata(ctx); metaErr == nil {
+			before = metadata.Generation
+			haveBefore = true
+		}
+	}
+
+	if err := st.Persist(ctx); err != nil {
+		return false, 0, err
+	}
+
+	if metadataStore, ok := st.(store.IndexMetadataStore); ok {
+		metadata, metaErr := metadataStore.GetIndexMetadata(ctx)
+		if metaErr != nil {
+			return false, 0, nil
+		}
+		if haveBefore && metadata.Generation > before {
+			return true, metadata.Generation, nil
+		}
+	}
+	return false, 0, nil
+}
+
 func persistIndexWithStatus(ctx context.Context, st store.VectorStore, recorder *watchstatus.Recorder) error {
 	updateWatchStatus(recorder.SetState(watchstatus.StateSaving))
-	err := st.Persist(ctx)
+	advanced, generation, err := persistVectorStoreWithGenerationLog(ctx, st)
 	if err != nil {
 		updateWatchStatus(recorder.RecordFailure("", "persist", err))
 		updateWatchStatus(recorder.SetState(watchstatus.StateSteady))
@@ -625,6 +664,9 @@ func persistIndexWithStatus(ctx context.Context, st store.VectorStore, recorder 
 		} else {
 			updateWatchStatus(recorder.SetIndexMetadata(metadata))
 		}
+	}
+	if advanced {
+		logSavedIndexGeneration(generation)
 	}
 	updateWatchStatus(recorder.SetState(watchstatus.StateSteady))
 	return nil
@@ -1233,7 +1275,7 @@ func watchProjectWithEventObserver(ctx context.Context, projectRoot string, emb 
 	emitInitialStatsSnapshot(ctx, st, symbolStore, projectRoot, onStats)
 
 	if cfg.Store.Backend != "gob" && (stats.FilesIndexed > 0 || stats.FilesRemoved > 0) {
-		updateWatchStatus(statusRecorder.AdvanceIndex(newestIndexedSourceTime(ctx, st)))
+		advanceIndexWithStatus(statusRecorder, newestIndexedSourceTime(ctx, st))
 	}
 	if err := persistIndexWithStatus(ctx, st, statusRecorder); err != nil {
 		log.Printf("Warning: failed to persist index: %v", err)
@@ -1354,7 +1396,7 @@ func runProjectWatchLoop(ctx context.Context, st store.VectorStore, symbolStore 
 			if outcome.err != nil {
 				updateWatchStatus(statusRecorder.RecordFailure(event.Path, outcome.stage, outcome.err))
 			} else if cfg.Store.Backend != "gob" && outcome.changed {
-				updateWatchStatus(statusRecorder.AdvanceIndex(newestIndexedSourceTime(ctx, st)))
+				advanceIndexWithStatus(statusRecorder, newestIndexedSourceTime(ctx, st))
 			}
 			updateWatchStatus(statusRecorder.FinishWork())
 		}
@@ -2972,8 +3014,10 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 
 	// persistAndShutdown persists all stores before returning from the event loop.
 	persistAndShutdown := func() {
-		if err := st.Persist(ctx); err != nil {
+		if advanced, generation, err := persistVectorStoreWithGenerationLog(ctx, st); err != nil {
 			log.Printf("Warning: failed to persist index on shutdown: %v", err)
+		} else if advanced {
+			logSavedIndexGeneration(generation)
 		}
 		for _, runtime := range runtimes {
 			if err := runtime.symbolStore.Persist(ctx); err != nil {
@@ -3008,8 +3052,10 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 			return nil
 
 		case <-persistTicker.C:
-			if err := st.Persist(ctx); err != nil {
+			if advanced, generation, err := persistVectorStoreWithGenerationLog(ctx, st); err != nil {
 				log.Printf("Warning: failed to persist index: %v", err)
+			} else if advanced {
+				logSavedIndexGeneration(generation)
 			}
 			for _, runtime := range runtimes {
 				if err := runtime.symbolStore.Persist(ctx); err != nil {
