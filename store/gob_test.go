@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -169,6 +170,81 @@ func TestGOBStore_PersistCreatesMissingParentDir(t *testing.T) {
 
 	if _, err := os.Stat(indexPath); err != nil {
 		t.Fatalf("expected persisted index file at %s: %v", indexPath, err)
+	}
+}
+
+func TestGOBStore_CloseDoesNotRewriteCleanIndex(t *testing.T) {
+	indexPath := filepath.Join(t.TempDir(), "index.gob")
+	ctx := context.Background()
+
+	writer := NewGOBStore(indexPath)
+	if err := writer.SaveDocument(ctx, Document{Path: "file.go", Hash: "hash"}); err != nil {
+		t.Fatalf("SaveDocument failed: %v", err)
+	}
+	if err := writer.Persist(ctx); err != nil {
+		t.Fatalf("Persist failed: %v", err)
+	}
+
+	before, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat before read failed: %v", err)
+	}
+
+	reader := NewGOBStore(indexPath)
+	if err := reader.Load(ctx); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	after, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatalf("Stat after read failed: %v", err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("clean Close changed index mtime: before=%s after=%s", before.ModTime(), after.ModTime())
+	}
+}
+
+func TestGOBStore_FailedPersistPreservesExistingIndex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("read-only directory behavior differs on Windows")
+	}
+
+	dir := t.TempDir()
+	indexPath := filepath.Join(dir, "index.gob")
+	ctx := context.Background()
+
+	store := NewGOBStore(indexPath)
+	if err := store.SaveDocument(ctx, Document{Path: "old.go", Hash: "old"}); err != nil {
+		t.Fatalf("SaveDocument failed: %v", err)
+	}
+	if err := store.Persist(ctx); err != nil {
+		t.Fatalf("initial Persist failed: %v", err)
+	}
+	before, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("ReadFile before failed persist: %v", err)
+	}
+
+	if err := store.SaveDocument(ctx, Document{Path: "new.go", Hash: "new"}); err != nil {
+		t.Fatalf("SaveDocument failed: %v", err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatalf("Chmod read-only failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+	if err := store.Persist(ctx); err == nil {
+		t.Fatal("Persist succeeded in read-only directory")
+	}
+
+	after, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("ReadFile after failed persist: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("failed Persist changed the existing index")
 	}
 }
 

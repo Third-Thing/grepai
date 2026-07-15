@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ type GOBStore struct {
 	lockPath  string
 	chunks    map[string]Chunk    // id -> chunk
 	documents map[string]Document // path -> document
+	dirty     bool
 	mu        sync.RWMutex
 }
 
@@ -43,6 +45,9 @@ func (s *GOBStore) SaveChunks(ctx context.Context, chunks []Chunk) error {
 	for _, chunk := range chunks {
 		s.chunks[chunk.ID] = chunk
 	}
+	if len(chunks) > 0 {
+		s.dirty = true
+	}
 
 	return nil
 }
@@ -59,6 +64,7 @@ func (s *GOBStore) DeleteByFile(ctx context.Context, filePath string) error {
 	for _, chunkID := range doc.ChunkIDs {
 		delete(s.chunks, chunkID)
 	}
+	s.dirty = true
 
 	return nil
 }
@@ -110,6 +116,7 @@ func (s *GOBStore) SaveDocument(ctx context.Context, doc Document) error {
 	defer s.mu.Unlock()
 
 	s.documents[doc.Path] = doc
+	s.dirty = true
 	return nil
 }
 
@@ -117,7 +124,10 @@ func (s *GOBStore) DeleteDocument(ctx context.Context, filePath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	delete(s.documents, filePath)
+	if _, ok := s.documents[filePath]; ok {
+		delete(s.documents, filePath)
+		s.dirty = true
+	}
 	return nil
 }
 
@@ -182,13 +192,22 @@ func (s *GOBStore) loadUnlocked() error {
 	if s.documents == nil {
 		s.documents = make(map[string]Document)
 	}
+	s.dirty = false
 
 	return nil
 }
 
 func (s *GOBStore) Persist(ctx context.Context) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.dirty {
+		if _, err := os.Stat(s.indexPath); err == nil {
+			return nil
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to inspect index file: %w", err)
+		}
+	}
 
 	if err := fileutil.EnsureParentDir(s.indexPath); err != nil {
 		return fmt.Errorf("failed to prepare index directory: %w", err)
@@ -198,28 +217,48 @@ func (s *GOBStore) Persist(ctx context.Context) error {
 	lockFile, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		// If we can't create lock file, proceed without locking (backward compat)
-		return s.persistUnlocked()
+		return s.persistAndMarkCleanUnlocked()
 	}
 	defer lockFile.Close()
 
 	if err := fileutil.FlockExclusive(lockFile, false); err != nil {
 		// If locking fails, proceed without locking (backward compat)
-		return s.persistUnlocked()
+		return s.persistAndMarkCleanUnlocked()
 	}
 	defer func() {
 		_ = fileutil.Funlock(lockFile)
 	}()
 
-	return s.persistUnlocked()
+	return s.persistAndMarkCleanUnlocked()
+}
+
+func (s *GOBStore) persistAndMarkCleanUnlocked() error {
+	if err := s.persistUnlocked(); err != nil {
+		return err
+	}
+	s.dirty = false
+	return nil
 }
 
 // persistUnlocked performs the actual persist without any locking.
 func (s *GOBStore) persistUnlocked() error {
-	file, err := os.Create(s.indexPath)
+	dir := filepath.Dir(s.indexPath)
+	file, err := os.CreateTemp(dir, "."+filepath.Base(s.indexPath)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("failed to create index file: %w", err)
+		return fmt.Errorf("failed to create index temp file: %w", err)
 	}
-	defer file.Close()
+	tmpPath := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := file.Chmod(0644); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("failed to set index temp file permissions: %w", err)
+	}
 
 	data := gobData{
 		Chunks:    s.chunks,
@@ -228,13 +267,43 @@ func (s *GOBStore) persistUnlocked() error {
 
 	encoder := gob.NewEncoder(file)
 	if err := encoder.Encode(data); err != nil {
+		_ = file.Close()
 		return fmt.Errorf("failed to encode index: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("failed to sync index temp file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close index temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, s.indexPath); err != nil {
+		return fmt.Errorf("failed to replace index file: %w", err)
+	}
+	cleanup = false
+
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("failed to open index directory for sync: %w", err)
+	}
+	if err := dirFile.Sync(); err != nil {
+		_ = dirFile.Close()
+		return fmt.Errorf("failed to sync index directory: %w", err)
+	}
+	if err := dirFile.Close(); err != nil {
+		return fmt.Errorf("failed to close index directory: %w", err)
 	}
 
 	return nil
 }
 
 func (s *GOBStore) Close() error {
+	s.mu.RLock()
+	dirty := s.dirty
+	s.mu.RUnlock()
+	if !dirty {
+		return nil
+	}
 	return s.Persist(context.Background())
 }
 
